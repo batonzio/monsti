@@ -85,9 +85,7 @@ struct Ui {
     app:gtk::Application,
     sprite:gtk::ApplicationWindow,
     menu:gtk::ApplicationWindow,
-    input:GtkBox,
-    visual:gtk::ApplicationWindow,
-    artwork:gtk::Picture,
+    picture:gtk::Picture,
     grid:gtk::Grid,
     meters_box:GtkBox,
     meters:Vec<gtk::ProgressBar>,
@@ -108,9 +106,7 @@ struct Ui {
     last_tick:Cell<Instant>,
     last_save:Cell<Instant>,
     drag_origin:Cell<Option<Position>>,
-    drag_delta:Cell<Option<(f64,f64)>>,
-    drag_timer:RefCell<Option<glib::SourceId>>,
-    visual_position:Cell<Option<Position>>,
+    pending_drag:Cell<Option<Position>>,
 }
 
 impl Ui {
@@ -121,30 +117,14 @@ impl Ui {
         let supported=allow_layer && gtk4_layer_shell::is_supported();
         let sprite=gtk::ApplicationWindow::builder().application(app).title("Monsti").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).hide_on_close(true).build();
         sprite.add_css_class("monsti-sprite");sprite.set_cursor_from_name(Some("default"));
-        layer(&sprite,"monsti-input",monitor.as_ref(),Layer::Overlay,supported);
-        // The input anchor is permanently transparent and never renders
-        // artwork. It receives only the sprite's alpha-shaped pointer area.
-        let input=GtkBox::new(Orientation::Vertical,0);
-        input.set_size_request(PET_SIZE,PET_SIZE);input.set_can_target(true);
-        input.set_tooltip_text(Some("Monsti — drag with left mouse; right click for care"));
-        sprite.set_child(Some(&input));
-        // Exactly one visible sprite at all times. Its layer is pointer
-        // transparent and can move independently of the stationary grab anchor.
-        let visual=gtk::ApplicationWindow::builder().application(app).title("Monsti").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).hide_on_close(true).build();
-        visual.add_css_class("monsti-sprite");visual.set_focusable(false);
-        // The input anchor is higher than the empty-input artwork. This
-        // does not depend on same-layer ordering or whether the compositor
-        // searches lower sibling surfaces when the top sibling rejects input.
-        layer(&visual,"monsti-pet",monitor.as_ref(),Layer::Top,supported);
-        let artwork=gtk::Picture::new();
-        artwork.set_can_shrink(true);artwork.set_can_target(false);
-        artwork.set_size_request(PET_SIZE,PET_SIZE);visual.set_child(Some(&artwork));
-        visual.connect_realize(|window|{
-            if let Some(surface)=window.surface(){surface.set_input_region(&gtk::cairo::Region::create());}
-        });
-        visual.connect_map(|window|{
-            if let Some(surface)=window.surface(){surface.set_input_region(&gtk::cairo::Region::create());}
-        });
+        layer(&sprite,"monsti-pet",monitor.as_ref(),Layer::Overlay,supported);
+        // One interactive picture in one visible native surface. Keep it
+        // stationary during the pointer grab and commit its margins on release.
+        let picture=gtk::Picture::new();
+        picture.set_can_shrink(true);picture.set_can_target(true);
+        picture.set_size_request(PET_SIZE,PET_SIZE);
+        picture.set_tooltip_text(Some("Monsti — hold and release left mouse to move; right click for care"));
+        sprite.set_child(Some(&picture));
         let menu=gtk::ApplicationWindow::builder().application(app).title("Monsti care").decorated(false).resizable(false).default_width(MENU_WIDTH).hide_on_close(true).build();
         menu.add_css_class("monsti-menu");menu.set_cursor_from_name(Some("default"));
         layer(&menu,"monsti-actions",monitor.as_ref(),Layer::Overlay,supported);
@@ -186,10 +166,10 @@ impl Ui {
         let status=gtk::Label::new(None);status.add_css_class("warning");status.set_wrap(true);status.set_max_width_chars(28);status.set_visible(false);card.append(&status);
         let now=Instant::now();
         let this=Rc::new(Self{
-            app:app.clone(),sprite,menu,input,visual,artwork,grid,meters_box,meters,restart,confirm,status,
+            app:app.clone(),sprite,menu,picture,grid,meters_box,meters,restart,confirm,status,
             state:RefCell::new(state), state_path,pos_path,assets,position:Cell::new(position),monitor,layer_supported:supported,
             clip:RefCell::new(None),frame:Cell::new(0),animation_timer:RefCell::new(None),
-            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),drag_delta:Cell::new(None),drag_timer:RefCell::new(None),visual_position:Cell::new(None),
+            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),
         });
         for (action,button) in action_buttons{
             let weak=Rc::downgrade(&this);button.connect_clicked(move |_|if let Some(ui)=weak.upgrade(){ui.care(action);});
@@ -208,21 +188,20 @@ impl Ui {
             if let Some(ui)=weak.upgrade(){ui.menu.set_visible(false);ui.update_menu();}
             glib::Propagation::Stop
         });
-        let weak=Rc::downgrade(&this);this.sprite.connect_map(move |_|if let Some(ui)=weak.upgrade(){ui.apply_input();ui.start_active();ui.visual.set_visible(true);});
-        let weak=Rc::downgrade(&this);this.sprite.connect_unmap(move |_|if let Some(ui)=weak.upgrade(){ui.stop();ui.menu.set_visible(false);ui.visual.set_visible(false);});
-        let weak=Rc::downgrade(&this);this.visual.connect_close_request(move |_|{if let Some(ui)=weak.upgrade(){ui.hide();}glib::Propagation::Stop});
+        let weak=Rc::downgrade(&this);this.sprite.connect_map(move |_|if let Some(ui)=weak.upgrade(){ui.apply_input();ui.start_active();});
+        let weak=Rc::downgrade(&this);this.sprite.connect_unmap(move |_|if let Some(ui)=weak.upgrade(){ui.stop();ui.menu.set_visible(false);});
         let click=gtk::GestureClick::new();click.set_button(gdk::BUTTON_SECONDARY);
         let weak=Rc::downgrade(&this);click.connect_released(move |g,_,_,_|if let Some(ui)=weak.upgrade(){
             if ui.menu.is_visible(){ui.menu.set_visible(false);ui.update_menu();}else{ui.open_menu();}
             g.set_state(gtk::EventSequenceState::Claimed);
         });
-        this.input.add_controller(click);
+        this.picture.add_controller(click);
         let drag=gtk::GestureDrag::new();drag.set_button(gdk::BUTTON_PRIMARY);
         let weak=Rc::downgrade(&this);drag.connect_drag_begin(move |_,_,_|if let Some(ui)=weak.upgrade(){ui.begin_drag();});
         let weak=Rc::downgrade(&this);drag.connect_drag_update(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.queue_drag(dx,dy);});
         let weak=Rc::downgrade(&this);drag.connect_drag_end(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.end_drag(dx,dy);});
         let weak=Rc::downgrade(&this);drag.connect_cancel(move |_,_|if let Some(ui)=weak.upgrade(){ui.cancel_drag();});
-        this.input.add_controller(drag);
+        this.picture.add_controller(drag);
         this.update_menu();this.set_position(position);
         this
     }
@@ -233,7 +212,6 @@ impl Ui {
     fn set_position(&self,pos:Position){
         let(w,h)=self.size();let p=pos.clamped(w,h,PET_SIZE,PET_SIZE);self.position.set(p);
         if self.layer_supported {self.sprite.set_margin(Edge::Left,p.x);self.sprite.set_margin(Edge::Top,p.y);}
-        self.place_visual(p);
     }
     fn begin_drag(&self){
         self.cancel_drag();
@@ -241,51 +219,27 @@ impl Ui {
         self.drag_origin.set(Some(self.position.get()));
         self.menu.set_visible(false);
     }
-    fn queue_drag(self:&Rc<Self>,dx:f64,dy:f64){
-        if self.drag_origin.get().is_none() || !self.layer_supported || !dx.is_finite() || !dy.is_finite() {return}
-        self.drag_delta.set(Some((dx,dy)));
-        // At most one visual margin update per frame interval.
-        if self.drag_timer.borrow().is_some(){return}
-        let weak=Rc::downgrade(self);
-        *self.drag_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(16),move ||{
-            if let Some(ui)=weak.upgrade(){ui.drag_timer.borrow_mut().take();ui.apply_drag();}
-        }));
-    }
-    fn place_visual(&self,target:Position){
-        if self.visual_position.get()!=Some(target){
-            if self.layer_supported{
-                self.visual.set_margin(Edge::Left,target.x);
-                self.visual.set_margin(Edge::Top,target.y);
-            }
-            self.visual_position.set(Some(target));
-        }
-    }
-    fn apply_drag(&self){
-        let Some((dx,dy))=self.drag_delta.take() else{return};
+    fn queue_drag(&self,dx:f64,dy:f64){
         let Some(origin)=self.drag_origin.get()else{return};
         if !self.layer_supported{return}
         let(w,h)=self.size();
-        let Some(target)=origin.drag_target(dx,dy,w,h) else{return};
-        self.place_visual(target);
+        // Track the cumulative candidate only. Never move or hide a surface
+        // during the implicit pointer grab: its coordinate frame stays fixed.
+        self.pending_drag.set(origin.drag_target(dx,dy,w,h));
     }
     fn end_drag(&self,dx:f64,dy:f64){
-        if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
-        self.drag_delta.set(None);
+        self.pending_drag.set(None);
         let Some(origin)=self.drag_origin.take()else{return};
-        let (w,h)=self.size();
-        let Some(target)=origin.drag_target(dx,dy,w,h)else{self.place_visual(origin);return};
-        // The visible artwork is already at the target. Commit the transparent
-        // input anchor once, at release; no second image or visual handoff.
-        self.place_visual(target);
+        let(w,h)=self.size();
+        let Some(target)=origin.drag_target(dx,dy,w,h)else{return};
+        // Exactly one position commit, from the final cumulative release offset.
         if target!=origin{self.set_position(target);self.persist_position();}
     }
     fn cancel_drag(&self){
-        if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
-        self.drag_delta.set(None);self.drag_origin.set(None);
-        self.place_visual(self.position.get());
+        self.pending_drag.set(None);self.drag_origin.set(None);
     }
     fn paint(&self,texture:&gdk::MemoryTexture){
-        self.artwork.set_paintable(Some(texture));
+        self.picture.set_paintable(Some(texture));
     }
     fn open_menu(&self){
         self.update_menu();
@@ -395,7 +349,7 @@ impl Ui {
     }
     fn care(self:&Rc<Self>,action:Action){
         let result=self.state.borrow_mut().perform(action);
-        self.input.set_tooltip_text(Some(result.message));
+        self.picture.set_tooltip_text(Some(result.message));
         self.update_menu();
         let spec=animation::reaction(&self.state.borrow(),result.reaction);
         self.set_clip(spec,true);
@@ -442,7 +396,7 @@ impl Ui {
         let mapped=self.sprite.is_mapped();
         self.menu.set_visible(false);self.sprite.set_visible(false);
         if !mapped {self.stop();}
-        self.visual.set_visible(false);self.clip.borrow_mut().take();self.artwork.set_paintable(None::<&gdk::Paintable>);
+        self.clip.borrow_mut().take();self.picture.set_paintable(None::<&gdk::Paintable>);
         // Keep only the existing event-loop instance; no idle ticking or decode.
         // Re-running the app activates the held application window again.
     }
@@ -488,31 +442,32 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     if ui.layer_supported{
         assert_eq!(ui.sprite.keyboard_mode(),KeyboardMode::None);
         assert_eq!(ui.menu.keyboard_mode(),KeyboardMode::None);
-        assert_eq!(ui.visual.keyboard_mode(),KeyboardMode::None);
         assert_eq!(ui.sprite.layer(),Layer::Overlay);
-        assert_eq!(ui.visual.layer(),Layer::Top);
         assert_eq!(ui.menu.layer(),Layer::Overlay);
-        assert!(ui.input.can_target());
+        assert!(ui.picture.can_target());
         let original=ui.position.get();
-        let (w,h)=ui.size();
-        let offset_x=if original.x>40{-40.}else{40.};
-        let offset_y=if original.y>20{-20.}else{20.};
-        let target=original.drag_target(offset_x,offset_y,w,h).unwrap();
+        let(w,h)=ui.size();
+        let dx=if original.x>40{-40.}else{40.};
+        let dy=if original.y>20{-20.}else{20.};
+        let target=original.drag_target(dx,dy,w,h).unwrap();
         ui.begin_drag();
-        for _ in 0..10 {ui.drag_delta.set(Some((offset_x,offset_y)));ui.apply_drag();}
-        assert_eq!(ui.visual_position.get(),Some(target));
+        for _ in 0..10 {ui.queue_drag(dx,dy);}
+        assert_eq!(ui.pending_drag.get(),Some(target));
         assert_eq!(ui.position.get(),original);
         assert_eq!(ui.sprite.margin(Edge::Left),original.x);
-        ui.end_drag(offset_x,offset_y);
+        assert_eq!(ui.sprite.margin(Edge::Top),original.y);
+        ui.end_drag(dx,dy);
         assert_eq!(ui.position.get(),target);
-        assert_eq!(ui.visual_position.get(),Some(target));
+        assert_eq!(ui.sprite.margin(Edge::Left),target.x);
+        assert_eq!(ui.sprite.margin(Edge::Top),target.y);
+        assert!(ui.pending_drag.get().is_none());
         ui.begin_drag();ui.end_drag(0.,0.);
         assert_eq!(ui.position.get(),target);
-        ui.begin_drag();ui.drag_delta.set(Some((-15.,10.)));ui.apply_drag();ui.cancel_drag();
+        ui.begin_drag();ui.queue_drag(-15.,10.);ui.cancel_drag();
         assert_eq!(ui.position.get(),target);
-        assert_eq!(ui.visual_position.get(),Some(target));
-        assert!(ui.input.first_child().is_none(),"input anchor must never contain a second visual");
-        assert!(!ui.visual.is_mapped());
+        assert_eq!(ui.sprite.margin(Edge::Left),target.x);
+        assert!(ui.pending_drag.get().is_none());
+        assert_eq!(ui.app.windows().len(),2,"only sprite and care menu exist");
     }
     ui.set_base();
     let (len,delays,cells)={
@@ -565,7 +520,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     ui.confirm.last_child().unwrap().downcast::<Button>().unwrap().emit_clicked();
     assert!(ui.grid.get_visible()&&!ui.restart.get_visible()&&!ui.confirm.get_visible());
     ui.stop();
-    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped()&&!ui.visual.is_mapped());
+    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
     println!("MONSTI_SMOKE_PASS frames={len} duration_ms={delays} alpha_cells={cells} menu={width}x{height} media={verified} timed loop/one-shot and terminal/restart verified; no mapping or state writes");
     Ok(())
 }

@@ -23,15 +23,11 @@ absolute development paths are embedded in the package manifest.
 
 ## Interaction
 
-- The visible 176×176 pet layer has an empty input region and no keyboard
-  focus. A matching fully transparent input anchor receives an alpha-shaped
-  pointer region. The input anchor is Overlay and the artwork is Top: this
-  avoids relying on same-layer ordering or compositor sibling hit testing.
-  Left drag moves only the single artwork from an immutable
-  surface-local press origin; the input anchor remains stationary until
-  release, when its margin commits once. No temporary preview, duplicate
-  image, or visual handoff is drawn. Cancel returns the same artwork to the
-  committed position.
+- One visible 176×176 pet layer receives an alpha-shaped input region and
+  never captures keyboard focus. Left press and pull records the cumulative
+  displacement; the actual pet remains stationary while held, and moves to
+  the new position once on release. No secondary preview or duplicate image
+  exists. Cancel leaves the committed position unchanged.
 - Right click shows an adjacent, monitor-clamped care layer. Its eight
   illustrated, named buttons and four need gauges use the shared core state.
   Restart is shown only in the terminal state, with a second explicit
