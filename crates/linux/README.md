@@ -23,11 +23,14 @@ absolute development paths are embedded in the package manifest.
 
 ## Interaction
 
-- One visible 176×176 pet layer receives an alpha-shaped input region and
-  never captures keyboard focus. Left press and pull records the cumulative
-  displacement; the actual pet remains stationary while held, and moves to
-  the new position once on release. No secondary preview or duplicate image
-  exists. Cancel leaves the committed position unchanged.
+- At rest one interactive 176×176 Overlay pet layer receives an alpha-shaped
+  input region and never captures keyboard focus. While dragging, the
+  original surface remains stationary and a temporary blank, input-transparent
+  Top layer maps. The original picture is cleared after that map; one short
+  paint interval later the temporary visual receives the current texture.
+  Only one picture owns visible artwork. On release the temporary image is
+  cleared and its layer destroyed; the exact final cumulative position is
+  committed once to the real surface. Cancel restores the original position.
 - Right click shows an adjacent, monitor-clamped care layer. Its eight
   illustrated, named buttons and four need gauges use the shared core state.
   Restart is shown only in the terminal state, with a second explicit

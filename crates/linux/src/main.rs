@@ -81,6 +81,14 @@ fn layer(window:&gtk::ApplicationWindow,name:&str,monitor:Option<&gdk::Monitor>,
     window.set_monitor(monitor);
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ArtOwner { Original, Neither, Temporary }
+struct DragVisual {
+    window:gtk::ApplicationWindow,
+    picture:gtk::Picture,
+    position:Cell<Position>,
+}
+
 struct Ui {
     app:gtk::Application,
     sprite:gtk::ApplicationWindow,
@@ -107,6 +115,10 @@ struct Ui {
     last_save:Cell<Instant>,
     drag_origin:Cell<Option<Position>>,
     pending_drag:Cell<Option<Position>>,
+    drag_visual:RefCell<Option<DragVisual>>,
+    art_owner:Cell<ArtOwner>,
+    drag_timer:RefCell<Option<glib::SourceId>>,
+    handoff_timer:RefCell<Option<glib::SourceId>>,
 }
 
 impl Ui {
@@ -118,12 +130,12 @@ impl Ui {
         let sprite=gtk::ApplicationWindow::builder().application(app).title("Monsti").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).hide_on_close(true).build();
         sprite.add_css_class("monsti-sprite");sprite.set_cursor_from_name(Some("default"));
         layer(&sprite,"monsti-pet",monitor.as_ref(),Layer::Overlay,supported);
-        // One interactive picture in one visible native surface. Keep it
-        // stationary during the pointer grab and commit its margins on release.
+        // The real interactive sprite is the only layer at rest. Its surface
+        // stays stationary during the temporary visual drag handoff.
         let picture=gtk::Picture::new();
         picture.set_can_shrink(true);picture.set_can_target(true);
         picture.set_size_request(PET_SIZE,PET_SIZE);
-        picture.set_tooltip_text(Some("Monsti — hold and release left mouse to move; right click for care"));
+        picture.set_tooltip_text(Some("Monsti — drag with left mouse; right click for care"));
         sprite.set_child(Some(&picture));
         let menu=gtk::ApplicationWindow::builder().application(app).title("Monsti care").decorated(false).resizable(false).default_width(MENU_WIDTH).hide_on_close(true).build();
         menu.add_css_class("monsti-menu");menu.set_cursor_from_name(Some("default"));
@@ -169,7 +181,7 @@ impl Ui {
             app:app.clone(),sprite,menu,picture,grid,meters_box,meters,restart,confirm,status,
             state:RefCell::new(state), state_path,pos_path,assets,position:Cell::new(position),monitor,layer_supported:supported,
             clip:RefCell::new(None),frame:Cell::new(0),animation_timer:RefCell::new(None),
-            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),
+            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),
         });
         for (action,button) in action_buttons{
             let weak=Rc::downgrade(&this);button.connect_clicked(move |_|if let Some(ui)=weak.upgrade(){ui.care(action);});
@@ -192,7 +204,10 @@ impl Ui {
         let weak=Rc::downgrade(&this);this.sprite.connect_unmap(move |_|if let Some(ui)=weak.upgrade(){ui.stop();ui.menu.set_visible(false);});
         let click=gtk::GestureClick::new();click.set_button(gdk::BUTTON_SECONDARY);
         let weak=Rc::downgrade(&this);click.connect_released(move |g,_,_,_|if let Some(ui)=weak.upgrade(){
-            if ui.menu.is_visible(){ui.menu.set_visible(false);ui.update_menu();}else{ui.open_menu();}
+            if ui.drag_origin.get().is_none(){
+                if ui.art_owner.get()!=ArtOwner::Original{ui.cancel_drag();}
+                if ui.menu.is_visible(){ui.menu.set_visible(false);ui.update_menu();}else{ui.open_menu();}
+            }
             g.set_state(gtk::EventSequenceState::Claimed);
         });
         this.picture.add_controller(click);
@@ -219,27 +234,136 @@ impl Ui {
         self.drag_origin.set(Some(self.position.get()));
         self.menu.set_visible(false);
     }
-    fn queue_drag(&self,dx:f64,dy:f64){
+    fn queue_drag(self:&Rc<Self>,dx:f64,dy:f64){
         let Some(origin)=self.drag_origin.get()else{return};
         if !self.layer_supported{return}
         let(w,h)=self.size();
-        // Track the cumulative candidate only. Never move or hide a surface
-        // during the implicit pointer grab: its coordinate frame stays fixed.
         self.pending_drag.set(origin.drag_target(dx,dy,w,h));
+        if !self.sprite.is_mapped(){return}
+        if self.drag_timer.borrow().is_some(){return}
+        let weak=Rc::downgrade(self);
+        *self.drag_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(16),move ||{
+            if let Some(ui)=weak.upgrade(){ui.drag_timer.borrow_mut().take();ui.move_drag_visual();}
+        }));
     }
-    fn end_drag(&self,dx:f64,dy:f64){
-        self.pending_drag.set(None);
+
+    /// Construct but do not map the temporary visual. It is blank to begin
+    /// with, has no input region or keyboard, and is destroyed on release.
+    fn create_drag_visual(self:&Rc<Self>,target:Position){
+        if self.drag_visual.borrow().is_some(){return}
+        let window=gtk::ApplicationWindow::builder().application(&self.app).title("Monsti").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).build();
+        window.add_css_class("monsti-sprite");window.set_focusable(false);
+        // Keep the real interactive Overlay above this temporary Top layer.
+        layer(&window,"monsti-drag",self.monitor.as_ref(),Layer::Top,self.layer_supported);
+        if self.layer_supported{window.set_margin(Edge::Left,target.x);window.set_margin(Edge::Top,target.y);}
+        let picture=gtk::Picture::new();picture.set_can_shrink(true);picture.set_can_target(false);
+        picture.set_size_request(PET_SIZE,PET_SIZE);window.set_child(Some(&picture));
+        window.connect_realize(|w|if let Some(surface)=w.surface(){surface.set_input_region(&gtk::cairo::Region::create());});
+        let weak=Rc::downgrade(self);window.connect_map(move |w|{
+            if let Some(surface)=w.surface(){surface.set_input_region(&gtk::cairo::Region::create());}
+            if let Some(ui)=weak.upgrade(){ui.start_visual_handoff();}
+        });
+        let weak=Rc::downgrade(self);window.connect_unmap(move |_|{
+            if let Some(ui)=weak.upgrade(){
+                if ui.drag_origin.get().is_some() && ui.drag_visual.borrow().is_some(){ui.cancel_drag();}
+            }
+        });
+        let weak=Rc::downgrade(self);window.connect_close_request(move |_|{
+            if let Some(ui)=weak.upgrade(){ui.cancel_drag();}
+            glib::Propagation::Stop
+        });
+        *self.drag_visual.borrow_mut()=Some(DragVisual{window,picture,position:Cell::new(target)});
+    }
+    fn move_drag_visual(self:&Rc<Self>){
+        let Some(target)=self.pending_drag.get()else{return};
+        let Some(origin)=self.drag_origin.get()else{return};
+        if !self.layer_supported || !self.sprite.is_mapped(){return}
+        if self.drag_visual.borrow().is_none(){
+            if target==origin{return}
+            self.create_drag_visual(target);
+            let window=self.drag_visual.borrow().as_ref().map(|visual|visual.window.clone());
+            if let Some(window)=window{window.set_visible(true);}
+        }else if let Some(visual)=self.drag_visual.borrow().as_ref(){
+            if visual.position.get()!=target{
+                visual.window.set_margin(Edge::Left,target.x);
+                visual.window.set_margin(Edge::Top,target.y);
+                visual.position.set(target);
+            }
+        }
+    }
+    fn current_texture(&self)->Option<gdk::MemoryTexture>{
+        self.clip.borrow().as_ref()?.frames.get(self.frame.get()).map(|frame|frame.texture.clone())
+    }
+    /// At most one picture owns pixels. Clear both paintables before switching
+    /// the owner; clearing the original after the blank visual maps also keeps
+    /// its interactive surface and allocated gesture widget in place.
+    fn switch_art(&self,owner:ArtOwner){
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+        if let Some(visual)=self.drag_visual.borrow().as_ref(){visual.picture.set_paintable(None::<&gdk::Paintable>);}
+        self.picture.set_opacity(if owner==ArtOwner::Original{1.}else{0.});
+        self.art_owner.set(owner);
+        if let Some(texture)=self.current_texture(){self.paint(&texture);}
+    }
+    fn start_visual_handoff(self:&Rc<Self>){
+        if self.drag_origin.get().is_none() || self.drag_visual.borrow().is_none(){return}
+        if self.art_owner.get()!=ArtOwner::Original{return}
+        // The temporary layer has mapped blank. Only now hide the source
+        // artwork, without hiding its window, and allow one paint interval.
+        self.switch_art(ArtOwner::Neither);
+        if let Some(timer)=self.handoff_timer.borrow_mut().take(){timer.remove();}
+        let weak=Rc::downgrade(self);
+        *self.handoff_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(18),move ||{
+            if let Some(ui)=weak.upgrade(){
+                ui.handoff_timer.borrow_mut().take();
+                let mapped=ui.drag_visual.borrow().as_ref().is_some_and(|v|v.window.is_mapped());
+                if ui.drag_origin.get().is_some()&&mapped{ui.switch_art(ArtOwner::Temporary);}
+                else{ui.cancel_drag();}
+            }
+        }));
+    }
+    fn discard_drag_visual(&self){
+        let visual=self.drag_visual.borrow_mut().take();
+        if let Some(visual)=visual{
+            visual.picture.set_paintable(None::<&gdk::Paintable>);
+            visual.window.set_visible(false);visual.window.destroy();
+        }
+    }
+    fn clear_drag_timers(&self){
+        if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
+        if let Some(timer)=self.handoff_timer.borrow_mut().take(){timer.remove();}
+    }
+    fn end_drag(self:&Rc<Self>,dx:f64,dy:f64){
+        self.clear_drag_timers();self.pending_drag.set(None);
         let Some(origin)=self.drag_origin.take()else{return};
         let(w,h)=self.size();
-        let Some(target)=origin.drag_target(dx,dy,w,h)else{return};
-        // Exactly one position commit, from the final cumulative release offset.
+        let target=origin.drag_target(dx,dy,w,h).unwrap_or(origin);
+        let switched=self.art_owner.get()!=ArtOwner::Original;
+        if switched{self.switch_art(ArtOwner::Neither);}
+        self.discard_drag_visual();
+        // The original still owns the same input grab coordinate frame until
+        // release. Commit its final native position exactly once.
         if target!=origin{self.set_position(target);self.persist_position();}
+        if switched && self.sprite.is_mapped(){
+            // The temporary image is already blank and gone. Allow the
+            // compositor one short frame to apply the actual final margins.
+            let weak=Rc::downgrade(self);
+            *self.handoff_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(18),move ||{
+                if let Some(ui)=weak.upgrade(){ui.handoff_timer.borrow_mut().take();ui.switch_art(ArtOwner::Original);}
+            }));
+        }else{self.switch_art(ArtOwner::Original);}
     }
     fn cancel_drag(&self){
-        self.pending_drag.set(None);self.drag_origin.set(None);
+        self.clear_drag_timers();self.pending_drag.set(None);self.drag_origin.set(None);
+        if self.art_owner.get()!=ArtOwner::Original{self.switch_art(ArtOwner::Neither);}
+        self.discard_drag_visual();
+        self.switch_art(ArtOwner::Original);
     }
     fn paint(&self,texture:&gdk::MemoryTexture){
-        self.picture.set_paintable(Some(texture));
+        match self.art_owner.get(){
+            ArtOwner::Original=>self.picture.set_paintable(Some(texture)),
+            ArtOwner::Neither=>{},
+            ArtOwner::Temporary=>if let Some(visual)=self.drag_visual.borrow().as_ref(){visual.picture.set_paintable(Some(texture));},
+        }
     }
     fn open_menu(&self){
         self.update_menu();
@@ -470,6 +594,31 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         assert_eq!(ui.app.windows().len(),2,"only sprite and care menu exist");
     }
     ui.set_base();
+    // Actual native picture ownership: at rest only the real sprite has
+    // pixels; an unmapped blank temporary layer takes over only after clear.
+    if ui.layer_supported{
+        assert!(ui.picture.paintable().is_some());
+        let target=ui.position.get();
+        ui.create_drag_visual(target);
+        {
+            let visual=ui.drag_visual.borrow();let visual=visual.as_ref().unwrap();
+            assert_eq!(visual.window.layer(),Layer::Top);
+            assert_eq!(visual.window.keyboard_mode(),KeyboardMode::None);
+            assert!(!visual.picture.can_target());
+            assert!(visual.picture.paintable().is_none());
+        }
+        ui.switch_art(ArtOwner::Neither);
+        assert!(ui.picture.paintable().is_none()&&ui.picture.opacity()==0.);
+        ui.switch_art(ArtOwner::Temporary);
+        assert!(ui.picture.paintable().is_none());
+        assert!(ui.drag_visual.borrow().as_ref().unwrap().picture.paintable().is_some());
+        let texture=ui.current_texture().unwrap();ui.paint(&texture);
+        assert!(ui.picture.paintable().is_none());
+        ui.cancel_drag();
+        assert!(ui.picture.paintable().is_some()&&ui.picture.opacity()==1.);
+        assert!(ui.drag_visual.borrow().is_none()&&ui.handoff_timer.borrow().is_none());
+        assert_eq!(ui.app.windows().len(),2);
+    }
     let (len,delays,cells)={
         let clip=ui.clip.borrow();let clip=clip.as_ref().expect("stage-one animation");
         assert!(clip.frames.len()>1 && clip.input_cells>0 && clip.input_cells<((PET_SIZE/4)*(PET_SIZE/4)) as usize);
@@ -520,7 +669,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     ui.confirm.last_child().unwrap().downcast::<Button>().unwrap().emit_clicked();
     assert!(ui.grid.get_visible()&&!ui.restart.get_visible()&&!ui.confirm.get_visible());
     ui.stop();
-    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
+    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
     println!("MONSTI_SMOKE_PASS frames={len} duration_ms={delays} alpha_cells={cells} menu={width}x{height} media={verified} timed loop/one-shot and terminal/restart verified; no mapping or state writes");
     Ok(())
 }

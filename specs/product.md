@@ -2,7 +2,7 @@
 
 ## Experience
 
-A clean transparent plant companion with no chat, no assistant, no model provider, no connection to other apps. Hold left mouse to drag and release to commit the position. The Linux alpha keeps one interactive surface stationary until release; do not layer a duplicate visual over its input. Right click opens an anchored icon grid: water, sun, shade, mist, pet, play, sleep, inspect. Tooltips and accessibility names are English; use graphics and need meters rather than long labels. Keyboard focus remains with the active desktop application. Hide/quit and a deliberate restart are available. Save and restore pet state and position locally.
+A clean transparent plant companion with no chat, no assistant, no model provider, no connection to other apps. Hold left mouse to drag and release to commit the position. Keep the interactive Wayland grab surface stationary while a transient non-input visual follows the held pointer; never show two artworks or leave a permanent second surface. Right click opens an anchored icon grid: water, sun, shade, mist, pet, play, sleep, inspect. Tooltips and accessibility names are English; use graphics and need meters rather than long labels. Keyboard focus remains with the active desktop application. Hide/quit and a deliberate restart are available. Save and restore pet state and position locally.
 
 ## Care and growth
 
