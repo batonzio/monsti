@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_DOCS = frozenset({
     "AGENTS.md", "CONTEXT.md", "README.md", "specs/product.md", "specs/core.md",
     "crates/core/CONTEXT.md", "crates/linux/CONTEXT.md", "docs/assets.md",
+    "docs/RELEASE-0.1.0-alpha.1.md",
 })
 INDEX_PATH = "knowledge/index.json"
 MAX_DOC_BYTES = 64 * 1024

@@ -15,7 +15,7 @@ class RetrievalTests(unittest.TestCase):
 
     def test_complete_allowlist_and_bounded_source_chunks(self):
         self.assertEqual({c.path for c in self.chunks}, query.ALLOWED_DOCS)
-        self.assertEqual(len(query.validate_index(self.index)), 8)
+        self.assertEqual(len(query.validate_index(self.index)), 9)
         for chunk in self.chunks:
             self.assertTrue(chunk.heading)
             self.assertLessEqual(len(chunk.excerpt), query.MAX_CHUNK_CHARS)

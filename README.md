@@ -30,6 +30,6 @@ The installer is user-local and does not change autostart. Launch Monsti from th
 
 ## Status
 
-**Early alpha.** Tested on Debian 13 with a layer-shell compositor. The Rust workspace passes 14 tests and the native GTK fixture decodes all 129 media files, checks animation timing, and verifies the reset confirmation. A live single-process pet surface has been observed. Manual pointer behavior on other compositors, multi-monitor hotplug and macOS are not yet certified. No autostart is installed.
+**Early alpha.** Tested on Debian 13 with a layer-shell compositor. The Rust workspace passes 15 tests and the native GTK fixture decodes all 129 media files, checks animation timing, and verifies the reset confirmation. A live single-process pet has been observed on DriftWM; the drag feedback bug was repaired using a stationary input anchor, and the renderer now keeps one visible sprite. Manual pointer behavior on other compositors, multi-monitor hotplug and macOS are not yet certified. No autostart is installed.
 
 Developer context is searchable offline: see `knowledge/README.md` (stdlib-only retrieval, not part of the application runtime).
