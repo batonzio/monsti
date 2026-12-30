@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from PIL import Image, ImageSequence
-from build_assets import MOODS, HEALTH, ACTIONS, SIZE, ICON_SIZE
+from build_assets import MOODS, HEALTH, ACTIONS, SIZE, ICON_SIZE, drag_sources, DRAG_DIRECTIONS
 
 
 def main():
@@ -25,6 +25,11 @@ def main():
     assert all(manifest['assets'][f'growth/growth-{n}-to-{n+1}/step-3.gif']['playback']=='reaction' for n in range(1,5))
     expected|={f'growth/growth-{n}-to-{n+1}/transition.gif' for n in range(1,5)}
     expected|={f'actions/{action}.png' for action in ACTIONS}|{'game-over.png'}
+    expected|={f'{subdir}/{direction}.gif' for source,subdir in drag_sources() for direction in DRAG_DIRECTIONS}
+    for source,subdir in drag_sources():
+        for direction in DRAG_DIRECTIONS:
+            entry=manifest['assets'][f'{subdir}/{direction}.gif']
+            assert entry['derived_from']==source and entry['source_sha256']==manifest['assets'][source]['sha256']
     assert expected==set(manifest['assets'])
     actual={str(f.relative_to(root)) for f in root.rglob('*') if f.suffix in ('.gif','.png','.webp')}
     assert actual==expected,('unexpected assets',sorted(actual^expected))

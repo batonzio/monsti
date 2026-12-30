@@ -9,7 +9,7 @@ BIN=${1:-"$ROOT/target/release/monsti"}
 [ -f "$ROOT/assets/manifest.json" ] || { printf '%s\n' 'Assets missing.' >&2; exit 1; }
 install -d "$BIN_DIR" "$DATA_DIR/monsti/assets" "$DATA_DIR/applications" "$DATA_DIR/icons/hicolor/176x176/apps"
 # Copy reviewed runtime art, not development inputs or tools.
-for sub in moods health growth actions; do
+for sub in moods health growth drag actions; do
   install -d "$DATA_DIR/monsti/assets/$sub"
   cp -R "$ROOT/assets/$sub/." "$DATA_DIR/monsti/assets/$sub/"
 done

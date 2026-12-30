@@ -48,6 +48,18 @@ pub fn base(state: &PetState) -> ClipSpec {
         Visual::Celebration => mood(stage,"idle",false),
     }
 }
+/// The direction names describe the actual motion, not the wind. The
+/// artwork bends opposite to motion, while retaining the exact saved phase.
+pub fn drag_clip(state:&PetState,dx:f64,dy:f64)->ClipSpec {
+    if !dx.is_finite()||!dy.is_finite()||(dx.abs().max(dy.abs())<0.5){return base(state)}
+    let direction=if dx.abs()>=dy.abs(){if dx<0.0{"left"}else{"right"}}else if dy<0.0{"up"}else{"down"};
+    let stage=state.stage();
+    match state.visual(){
+        Visual::Healthy|Visual::Celebration=>ClipSpec{path:format!("drag/stage-{stage}/{direction}.gif").into(),once:false},
+        Visual::Unfolding=>ClipSpec{path:format!("drag/growth-{stage}-to-{}/step-{}/{direction}.gif",stage+1,state.unfold_progress().unwrap_or(0)).into(),once:false},
+        Visual::Yellow|Visual::GameOver=>base(state),
+    }
+}
 pub fn reaction(state: &PetState, r: Reaction) -> ClipSpec {
     let stage=state.stage();
     if state.is_game_over() { return dead(); }
@@ -211,6 +223,23 @@ mod tests {
                     assert_eq!(base(&state),mood(from+1,"idle",false));
                     assert_eq!(base(&state),base(&serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap()));
                 }
+            }
+        }
+    }
+    #[test] fn drag_selects_real_direction_and_preserves_every_growth_phase(){
+        let mut state=PetState::new();
+        let dirs=[(-12.,2.,"left"),(12.,1.,"right"),(1.,-12.,"up"),(-1.,12.,"down")];
+        for stage in 1..=5 {
+            for (dx,dy,id) in dirs {assert_eq!(drag_clip(&state,dx,dy),ClipSpec{path:format!("drag/stage-{stage}/{id}.gif").into(),once:false});}
+            assert_eq!(drag_clip(&state,0.,0.),base(&state));
+            assert_eq!(drag_clip(&state,f64::NAN,0.),base(&state));
+            if stage==5{break}
+            for _ in 0..state.growth_target(){care_once(&mut state);}
+            for step in 0..=2 {
+                let before=serde_json::to_vec(&state).unwrap();
+                for (dx,dy,id) in dirs {assert_eq!(drag_clip(&state,dx,dy),ClipSpec{path:format!("drag/growth-{stage}-to-{}/step-{step}/{id}.gif",stage+1).into(),once:false});}
+                assert_eq!(serde_json::to_vec(&state).unwrap(),before);
+                care_once(&mut state);
             }
         }
     }
