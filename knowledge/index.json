@@ -1,1 +1,15 @@
-{"schema":"monsti.documentation-index.v1","scope":"monsti-only","retrieval":"local keyword and path lookup","documents":[{"path":"CONTEXT.md","tags":["architecture","scope","offline"]},{"path":"specs/product.md","tags":["care","growth","neglect","visual","release"]},{"path":"crates/core/CONTEXT.md","tags":["state","persistence","rules"]},{"path":"crates/linux/CONTEXT.md","tags":["wayland","drag","menu","animation"]},{"path":"docs/assets.md","tags":["sprite","provenance","manifest"]}]}
+{
+  "schema": "monsti.documentation-index.v1",
+  "scope": "monsti-only",
+  "retrieval": "local deterministic BM25 on bounded Markdown heading chunks",
+  "documents": [
+    {"path": "AGENTS.md", "tags": ["agent", "scope", "contributor", "tests"]},
+    {"path": "CONTEXT.md", "tags": ["architecture", "scope", "offline"]},
+    {"path": "README.md", "tags": ["build", "install", "usage", "wayland"]},
+    {"path": "specs/product.md", "tags": ["care", "growth", "neglect", "visual", "release"]},
+    {"path": "specs/core.md", "tags": ["care", "growth", "state", "persistence", "rules"]},
+    {"path": "crates/core/CONTEXT.md", "tags": ["state", "persistence", "rules", "component"]},
+    {"path": "crates/linux/CONTEXT.md", "tags": ["wayland", "drag", "menu", "animation"]},
+    {"path": "docs/assets.md", "tags": ["assets", "sprite", "provenance", "manifest"]}
+  ]
+}
