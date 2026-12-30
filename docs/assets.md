@@ -10,9 +10,7 @@ Assets are relative to the project root. Every sprite uses a consistent 176 × 1
 | --- | --- |
 | Mood loop/reaction | `assets/moods/stage-{1..5}/{id}.gif` |
 | Health | `assets/health/stage-{1..5}/{yellow,severe,shed,recover}.gif` |
-| Persistent growing leaf | `assets/growth/growth-{n}-to-{n+1}/step-{0..2}.png`, n = 1..4 |
-| Final unfolding once | `assets/growth/growth-{n}-to-{n+1}/step-3.gif`, n = 1..4 |
-| Optional original short growth transition | `assets/growth/growth-{n}-to-{n+1}/transition.gif` |
+| Growing leaf | `assets/growth/growth-{n}-to-{n+1}/`, n = 1..4: persistent `step-{0..2}.png`, final one-shot `step-3.gif`, optional original short `transition.gif` |
 | Leafless game over | `assets/game-over.png` |
 | Action icon | `assets/actions/{id}.png` |
 

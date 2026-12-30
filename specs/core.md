@@ -37,6 +37,11 @@ messages are English.
   to form a new leaf. Then three *additional* helpful actions unfold it;
   only after the third the next stage begins and its streak resets to zero.
   Any missed opportunity resets the growth streak and unfinished unfolding.
+  Saved growth progress 0, 1, and 2 means new bud, opening, and partly
+  unfolded leaf respectively. These phases are static visual state, not
+  playback time. The third additional helpful action alone emits `Grew`,
+  advances the stage, and allows one final unfolding reaction; reloading the
+  persisted growth state never emits the milestone or replays animation.
 - At stage 5, a 25-action streak celebrates the maximum five leaves; no sixth
   stage exists. Missing a window breaks this streak too. Recovery and growth
   use the same helpful actions. The final state is not a permanent win-lock:
