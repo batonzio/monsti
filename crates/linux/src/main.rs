@@ -1,9 +1,11 @@
 mod animation;
 mod position;
 mod cursor;
+mod idle;
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*, Align, Box as GtkBox, Button, Orientation};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use glib::variant::ToVariant;
 use monsti_core::{Action, PetState};
 use position::{Position, MENU_HEIGHT, MENU_WIDTH, PET_SIZE};
 use std::cell::{Cell, RefCell};
@@ -108,6 +110,32 @@ struct NativeDrag {
     started:Instant,
 }
 
+struct IdleMotion {
+    plan:idle::IdlePlan,
+    started:Instant,
+    current:Cell<Position>,
+}
+
+fn playback_is_playing(reply:&glib::Variant)->bool{
+    if reply.type_().as_str()!="(v)"{return false}
+    reply.get::<(glib::Variant,)>().and_then(|(value,)|value.get::<String>()).as_deref()==Some("Playing")
+}
+/// Only ask existing local MPRIS services about their playback status, never
+/// metadata, track names, audio samples, or commands. All calls are bounded
+/// and explicitly forbid starting a service.
+async fn local_music_playing(connection:gio::DBusConnection)->bool{
+    let flags=gio::DBusCallFlags::NO_AUTO_START;
+    let Ok(reply)=connection.call_future(Some("org.freedesktop.DBus"),"/org/freedesktop/DBus","org.freedesktop.DBus","ListNames",None,None,flags,300).await else{return false};
+    if reply.type_().as_str()!="(as)"{return false}
+    let Some((names,))=reply.get::<(Vec<String>,)>()else{return false};
+    let parameters=("org.mpris.MediaPlayer2.Player","PlaybackStatus").to_variant();
+    for player in names.into_iter().filter(|name|name.starts_with("org.mpris.MediaPlayer2.")).take(4){
+        let response=connection.call_future(Some(&player),"/org/mpris/MediaPlayer2","org.freedesktop.DBus.Properties","Get",Some(&parameters),None,flags,300).await;
+        if response.as_ref().is_ok_and(playback_is_playing){return true}
+    }
+    false
+}
+
 struct Ui {
     app:gtk::Application,
     sprite:gtk::ApplicationWindow,
@@ -145,6 +173,13 @@ struct Ui {
     native_timer:RefCell<Option<glib::SourceId>>,
     native_latched:Cell<bool>,
     wind_delta:Cell<Option<(f64,f64)>>,
+    idle_planner:RefCell<idle::IdlePlanner>,
+    idle_motion:RefCell<Option<IdleMotion>>,
+    idle_timer:RefCell<Option<glib::SourceId>>,
+    music_playing:Cell<bool>,
+    music_checked:Cell<Option<Instant>>,
+    music_busy:Cell<bool>,
+    music_epoch:Cell<u64>,
 }
 
 impl Ui {
@@ -203,11 +238,13 @@ impl Ui {
         footer.append(&hide);footer.append(&quit);footer.append(&close);card.append(&footer);
         let status=gtk::Label::new(None);status.add_css_class("warning");status.set_wrap(true);status.set_max_width_chars(28);status.set_visible(false);card.append(&status);
         let now=Instant::now();
+        // Non-secret PRNG seed, never used for elapsed-care time.
+        let seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(1)^u64::from(std::process::id());
         let this=Rc::new(Self{
             app:app.clone(),sprite,menu,picture,blank:blank_texture(),grid,meters_box,meters,restart,confirm,status,
             state:RefCell::new(state), state_path,pos_path,assets,position:Cell::new(position),monitor,layer_supported:supported,
             clip:RefCell::new(None),frame:Cell::new(0),animation_timer:RefCell::new(None),
-            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),handoff_tick:RefCell::new(None),live_drag_disabled:Cell::new(false),native_drag:RefCell::new(None),native_timer:RefCell::new(None),native_latched:Cell::new(false),wind_delta:Cell::new(None),
+            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),handoff_tick:RefCell::new(None),live_drag_disabled:Cell::new(false),native_drag:RefCell::new(None),native_timer:RefCell::new(None),native_latched:Cell::new(false),wind_delta:Cell::new(None),idle_planner:RefCell::new(idle::IdlePlanner::new(seed)),idle_motion:RefCell::new(None),idle_timer:RefCell::new(None),music_playing:Cell::new(false),music_checked:Cell::new(None),music_busy:Cell::new(false),music_epoch:Cell::new(0),
         });
         for (action,button) in action_buttons{
             let weak=Rc::downgrade(&this);button.connect_clicked(move |_|if let Some(ui)=weak.upgrade(){ui.care(action);});
@@ -255,6 +292,7 @@ impl Ui {
         if self.layer_supported {self.sprite.set_margin(Edge::Left,p.x);self.sprite.set_margin(Edge::Top,p.y);}
     }
     fn begin_drag(self:&Rc<Self>,x:f64,y:f64){
+        self.cancel_idle(true);
         self.cancel_drag();
         if !self.layer_supported {return}
         self.drag_origin.set(Some(self.position.get()));
@@ -524,7 +562,8 @@ impl Ui {
             ArtOwner::Temporary=>if let Some(visual)=self.drag_visual.borrow().as_ref(){visual.picture.set_paintable(Some(texture));},
         }
     }
-    fn open_menu(&self){
+    fn open_menu(self:&Rc<Self>){
+        self.cancel_idle(false);
         self.update_menu();
         let(w,h)=self.size();let p=self.position.get().menu(w,h);
         if self.layer_supported {self.menu.set_margin(Edge::Left,p.x);self.menu.set_margin(Edge::Top,p.y);}
@@ -630,7 +669,119 @@ impl Ui {
             if self.sprite.is_mapped(){self.schedule_frame();}
         }else{self.set_base();}
     }
+    fn idle_eligible(&self)->bool{
+        if !self.layer_supported || !self.sprite.is_mapped() || self.menu.is_visible() ||
+            self.drag_origin.get().is_some() || self.art_owner.get()!=ArtOwner::Original{return false}
+        let state=self.state.borrow();
+        if !matches!(state.visual(),monsti_core::Visual::Healthy|monsti_core::Visual::Celebration){return false}
+        let clip=self.clip.borrow();
+        let Some(clip)=clip.as_ref()else{return false};
+        !clip.spec.once && (self.idle_motion.borrow().is_some() ||
+            clip.spec.path.file_name().is_some_and(|name|name=="idle.gif"))
+    }
+    fn clear_music_hint(&self){
+        if self.music_busy.get()||self.music_checked.get().is_some()||self.music_playing.get(){
+            self.music_epoch.set(self.music_epoch.get().wrapping_add(1));
+            self.music_busy.set(false);self.music_checked.set(None);self.music_playing.set(false);
+        }
+    }
+    fn probe_music(self:&Rc<Self>){
+        if self.music_busy.get() || self.music_checked.get().is_some_and(|at|at.elapsed()<Duration::from_millis(900)){return}
+        let Some(connection)=self.app.dbus_connection()else{return};
+        let generation=self.music_epoch.get();self.music_busy.set(true);
+        let weak=Rc::downgrade(self);
+        glib::spawn_future_local(async move{
+            let playing=local_music_playing(connection).await;
+            let Some(ui)=weak.upgrade()else{return};
+            if ui.music_epoch.get()!=generation{return}
+            ui.music_busy.set(false);
+            if !ui.idle_eligible(){ui.clear_music_hint();return}
+            ui.music_playing.set(playing);ui.music_checked.set(Some(Instant::now()));
+            let dancing=ui.idle_motion.borrow().as_ref().is_some_and(|motion|motion.plan.kind==idle::IdleKind::Dance);
+            if dancing&&!playing{ui.cancel_idle(false);}
+        });
+    }
+    fn music_fresh(&self)->bool{
+        self.music_playing.get() && self.music_checked.get().is_some_and(|at|at.elapsed()<=Duration::from_millis(2500))
+    }
+    fn poll_idle(self:&Rc<Self>,elapsed_ms:u64){
+        let(w,h)=self.size();
+        let Some(bounds)=idle::Bounds::for_output(w,h,PET_SIZE,PET_SIZE)else{self.cancel_idle(false);return};
+        let eligible=self.idle_eligible();
+        if eligible{
+            let due={let planner=self.idle_planner.borrow();!planner.is_active()&&planner.remaining_ms()<=3000};
+            let dancing=self.idle_motion.borrow().as_ref().is_some_and(|motion|motion.plan.kind==idle::IdleKind::Dance);
+            if due||dancing{self.probe_music();}
+        }else{self.clear_music_hint();}
+        let pos=self.position.get();
+        let event=self.idle_planner.borrow_mut().poll(elapsed_ms,eligible,self.music_fresh(),idle::Point{x:pos.x,y:pos.y},bounds);
+        match event{
+            idle::IdleEvent::None=>{},
+            idle::IdleEvent::Started(plan)=>self.start_idle(plan),
+            idle::IdleEvent::Cancelled(_)=>self.cancel_idle(false),
+        }
+    }
+    fn start_idle(self:&Rc<Self>,plan:idle::IdlePlan){
+        let pos=Position{x:plan.origin.x,y:plan.origin.y};
+        *self.idle_motion.borrow_mut()=Some(IdleMotion{plan,started:Instant::now(),current:Cell::new(pos)});
+        let name=match plan.kind{idle::IdleKind::Hop=>"happy",idle::IdleKind::Wander=>"curious",idle::IdleKind::Dance=>"play"};
+        let stage=self.state.borrow().stage();
+        self.set_clip(animation::ClipSpec{path:format!("moods/stage-{stage}/{name}.gif").into(),once:false},false);
+        if !self.sprite.is_mapped(){return}
+        let weak=Rc::downgrade(self);
+        *self.idle_timer.borrow_mut()=Some(glib::timeout_add_local(Duration::from_millis(33),move ||{
+            let Some(ui)=weak.upgrade()else{return glib::ControlFlow::Break};
+            if !ui.idle_eligible(){
+                ui.idle_timer.borrow_mut().take();ui.cancel_idle(false);
+                return glib::ControlFlow::Break
+            }
+            let elapsed=ui.idle_motion.borrow().as_ref().map(|motion|motion.started.elapsed().as_millis() as u64);
+            if elapsed.is_some_and(|ms|ui.step_idle(ms)){glib::ControlFlow::Continue}
+            else{ui.idle_timer.borrow_mut().take();glib::ControlFlow::Break}
+        }));
+    }
+    /// Programmatic idle motion adjusts only the current existing layer's
+    /// visual margins. Committed user position changes once on completion.
+    fn step_idle(self:&Rc<Self>,elapsed_ms:u64)->bool{
+        let frame={
+            let motion=self.idle_motion.borrow();
+            let Some(motion)=motion.as_ref()else{return false};
+            let frame=motion.plan.sample(elapsed_ms);
+            let p=Position{x:frame.position.x,y:frame.position.y};
+            if motion.current.replace(p)!=p&&self.layer_supported{
+                self.sprite.set_margin(Edge::Left,p.x);self.sprite.set_margin(Edge::Top,p.y);
+            }
+            frame
+        };
+        if !frame.finished{return true}
+        self.idle_motion.borrow_mut().take();
+        if let Some(point)=self.idle_planner.borrow_mut().complete(){
+            let dest=Position{x:point.x,y:point.y};let previous=self.position.get();
+            self.set_position(dest);
+            if dest!=previous{self.persist_position();}
+        }
+        self.set_base();false
+    }
+    fn cancel_idle(self:&Rc<Self>,freeze_for_drag:bool){
+        if let Some(timer)=self.idle_timer.borrow_mut().take(){timer.remove();}
+        let motion=self.idle_motion.borrow_mut().take();
+        let origin=self.idle_planner.borrow_mut().cancel();
+        self.clear_music_hint();
+        if let Some(motion)=motion{
+            let p=if freeze_for_drag{
+                // If a real press catches a bouncing plant, freeze its visible
+                // position rather than move the gesture surface under the grab.
+                motion.current.get()
+            }else{
+                let p=origin.unwrap_or(motion.plan.origin);Position{x:p.x,y:p.y}
+            };
+            let previous=self.position.get();
+            self.set_position(p);if freeze_for_drag&&p!=previous{self.persist_position();}
+            self.set_base();
+        }
+    }
     fn care(self:&Rc<Self>,action:Action){
+        self.cancel_idle(false);
         let result=self.state.borrow_mut().perform(action);
         self.picture.set_tooltip_text(Some(result.message));
         self.update_menu();
@@ -657,13 +808,15 @@ impl Ui {
             ui.last_tick.set(if elapsed>3{now}else{ui.last_tick.get()+Duration::from_secs(elapsed)});
             let event=ui.state.borrow_mut().tick(elapsed.min(2));
             if let Some(r)=event.reaction{
+                ui.cancel_idle(false);
                 let spec=animation::reaction(&ui.state.borrow(),r);
                 ui.set_clip(spec,true);
             }
             if event.changed{
                 ui.update_menu();
-                if event.reaction.is_none() && !ui.clip.borrow().as_ref().is_some_and(|c|c.spec.once) {ui.set_base();}
+                if event.reaction.is_none() && ui.idle_motion.borrow().is_none() && ui.drag_origin.get().is_none() && !ui.clip.borrow().as_ref().is_some_and(|c|c.spec.once) {ui.set_base();}
             }
+            ui.poll_idle(elapsed.saturating_mul(1000));
             if event.reaction.is_some() || now.duration_since(ui.last_save.get())>=Duration::from_secs(60){ui.persist_state();}
             if ui.state.borrow().is_game_over(){ui.tick_timer.borrow_mut().take();glib::ControlFlow::Break}else{glib::ControlFlow::Continue}
         }));
@@ -674,6 +827,7 @@ impl Ui {
         self.start_tick();
     }
     fn stop(self:&Rc<Self>){
+        self.cancel_idle(false);
         self.stop_animation();
         if let Some(timer)=self.tick_timer.borrow_mut().take(){timer.remove();}
         self.cancel_drag();
@@ -892,6 +1046,33 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         let spec=animation::ClipSpec{path:format!("actions/{id}.png").into(),once:false};
         assert_eq!(animation::load(&assets,spec)?.frames.len(),1);verified+=1;
     }
+    // Advance only the pure planner's model time, no 3–7 minute wait or
+    // real MPRIS/desktop calls. Native margin changes stay on the same
+    // unmapped sprite; care state never changes.
+    if ui.layer_supported{
+        *ui.state.borrow_mut()=PetState::new();ui.set_base();
+        let before=ui.position.get();let needs=ui.state.borrow().needs();
+        let(w,h)=ui.size();let bounds=idle::Bounds::for_output(w,h,PET_SIZE,PET_SIZE).unwrap();
+        let point=idle::Point{x:before.x,y:before.y};
+        let plan=(0..=idle::MAX_IDLE_MS/1000+2).find_map(|_|{
+            match ui.idle_planner.borrow_mut().poll(1000,true,false,point,bounds){
+                idle::IdleEvent::Started(plan)=>Some(plan),_=>None,
+            }
+        }).expect("bounded synthetic idle plan");
+        ui.start_idle(plan);assert!(ui.idle_motion.borrow().is_some());assert_eq!(ui.app.windows().len(),2);
+        assert!(ui.step_idle(plan.duration_ms/2));assert_eq!(ui.position.get(),before);
+        ui.cancel_idle(false);assert_eq!(ui.position.get(),before);assert!(ui.idle_motion.borrow().is_none());
+        let plan=(0..=idle::MAX_IDLE_MS/1000+2).find_map(|_|{
+            match ui.idle_planner.borrow_mut().poll(1000,true,false,point,bounds){
+                idle::IdleEvent::Started(plan)=>Some(plan),_=>None,
+            }
+        }).expect("bounded synthetic idle plan");
+        ui.start_idle(plan);assert!(!ui.step_idle(plan.duration_ms));
+        assert_eq!(ui.position.get(),Position{x:plan.destination.x,y:plan.destination.y});
+        assert_eq!(ui.state.borrow().needs(),needs);assert_eq!(ui.state.borrow().stage(),1);
+        assert!(ui.idle_timer.borrow().is_none()&&ui.idle_motion.borrow().is_none());
+        println!("MONSTI_IDLE_SMOKE_PASS bounded model-time motion, cancel and commit; one sprite; no music queries");
+    }
     let spec=animation::ClipSpec{path:"game-over.png".into(),once:false};
     assert_eq!(animation::load(&assets,spec)?.frames.len(),1);verified+=1;
     ui.state.borrow_mut().tick(monsti_core::CARE_PERIOD_SECS*monsti_core::SHED_AT as u64);
@@ -903,7 +1084,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     ui.confirm.last_child().unwrap().downcast::<Button>().unwrap().emit_clicked();
     assert!(ui.grid.get_visible()&&!ui.restart.get_visible()&&!ui.confirm.get_visible());
     ui.stop();
-    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.handoff_tick.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&ui.native_timer.borrow().is_none()&&ui.native_drag.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
+    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.handoff_tick.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&ui.native_timer.borrow().is_none()&&ui.native_drag.borrow().is_none()&&ui.idle_timer.borrow().is_none()&&ui.idle_motion.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
     println!("MONSTI_SMOKE_PASS frames={len} duration_ms={delays} alpha_cells={cells} menu={width}x{height} media={verified} timed loop/one-shot and terminal/restart verified; no mapping or state writes");
     Ok(())
 }
@@ -911,6 +1092,13 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
 #[cfg(test)]
 mod drag_buffer_tests{
     use super::*;
+    #[test] fn playback_status_is_a_boolean_hint_only(){
+        let playing=("Playing".to_variant(),).to_variant();
+        let paused=("Paused".to_variant(),).to_variant();
+        assert!(playback_is_playing(&playing));
+        assert!(!playback_is_playing(&paused));
+        assert!(!playback_is_playing(&("Playing",).to_variant()));
+    }
     #[test] fn blank_texture_forces_nonempty_but_invisible_render_node(){
         let bytes=blank_rgba();
         assert_eq!(bytes.len(),(PET_SIZE*PET_SIZE*4) as usize);

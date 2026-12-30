@@ -164,6 +164,9 @@ impl IdlePlanner {
 
     pub fn is_active(&self) -> bool { self.active.is_some() }
 
+    /// A UI may ask for a fresh local playback hint just before a due plan.
+    pub fn remaining_ms(&self) -> u64 { self.remaining_ms }
+
     fn reset_wait(&mut self) {
         self.remaining_ms = self.random.between(MIN_IDLE_MS, MAX_IDLE_MS);
     }

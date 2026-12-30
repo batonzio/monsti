@@ -4,7 +4,7 @@
 
 ![Illustrated care controls](docs/care-icons.png)
 
-A little plant that lives on your Linux desktop. Water it, give it light, play with it, and watch a tiny variegated Monstera grow into five leaves. Look after it: missed care turns one leaf yellow; continued neglect makes it fall.
+A little plant that lives on your Linux desktop. Water it, give it light, play with it, and watch a tiny variegated Monstera grow into five leaves. Look after it: missed care turns one leaf yellow; continued neglect makes it fall. When comfortably idle, it may hop, wander nearby or dance to already-playing local media.
 
 Monsti is offline and visual-first: hold the left mouse button to move your pet, right-click for illustrated care controls. No AI, telemetry, account, global key monitoring or network access. The portable Rust core is independent of the Linux adapter; other platforms are not part of this initial release.
 
@@ -30,6 +30,6 @@ The installer is user-local and does not change autostart. Launch Monsti from th
 
 ## Status
 
-**Early alpha.** Tested on Debian 13 with a layer-shell compositor. The Rust workspace passes 15 tests and the native GTK fixture decodes all 129 media files, checks animation timing, and verifies the reset confirmation. A live single-process pet has been observed on DriftWM; the current candidate uses one interactive sprite at rest and exclusive artwork transfer during live drag, committing the cumulative position once on release. Physical acceptance of this revised interaction is pending. Manual pointer behavior on other compositors, multi-monitor hotplug and macOS are not yet certified. No autostart is installed.
+**Early alpha.** Tested on Debian 13/DriftWM. The Rust workspace passes 29 tests; the native GTK fixture decodes all 197 media files and checks animation timing, reset confirmation and autonomous motion in simulated model time. Native one-surface drag and directional wind animations were physically accepted on DriftWM. The new rare idle behavior is validated synthetically; manual testing on other compositors, real media playback, multi-monitor hotplug and macOS are not yet certified. No autostart is installed.
 
 Developer context is searchable offline: see `knowledge/README.md` (stdlib-only retrieval, not part of the application runtime).

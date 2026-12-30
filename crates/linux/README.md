@@ -42,6 +42,16 @@ absolute development paths are embedded in the package manifest.
   illustrated, named buttons and four need gauges use the shared core state.
   Restart is shown only in the terminal state, with a second explicit
   confirmation action.
+- After 3–7 minutes of consecutive visible healthy idle, the same native
+  sprite may hop, wander or dance for up to 1.8 seconds and remain within
+  60 logical pixels. The one-second existing active tick chooses a plan;
+  a 33ms visual timer exists only while it moves. An explicit interaction
+  cancels the motion; a new drag freezes its current visible anchor. The
+  committed position is saved only on completion or explicit user movement.
+  A short dance is allowed only with a fresh local MPRIS PlaybackStatus
+  "Playing" hint; probe the already present session bus just before a due
+  rare plan and during a dance, never fetch metadata or start playback.
+  No music status requests happen while hidden, busy, or between idle windows.
 - Close the care panel, hide the pet (launch Monsti again to reveal it),
   or quit via the footer icons. Neither layer takes keyboard focus.
 - While hidden, no animation, active-time tick or visible sprite textures
@@ -58,7 +68,8 @@ window or writes to user state. It exercises the real frame-advance routine
 at decoded delays, loop vs one-shot behavior, all 197 media files, terminal
 state and the actual restart confirmation button, alpha input union,
 native non-exclusive layer setup (if the display supports it), and menu
-geometry. For a private session bus use
+geometry. Idle testing advances deterministic model time in one fixture;
+real pointer or MPRIS actions are not needed. For a private session bus use
 `GIO_USE_VFS=local GSETTINGS_BACKEND=memory dbus-run-session -- ...`.
 Unit tests cover bounded positions/frames and portable core invariants;
 this does not certify physical compositor drag, click-through or
