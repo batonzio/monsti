@@ -1,0 +1,22 @@
+# Product contract v0.1
+
+## Experience
+
+A clean transparent plant companion with no chat, no assistant, no model provider, no connection to other apps. Hold left mouse to drag. Right click opens an anchored icon grid: water, sun, shade, mist, pet, play, sleep, inspect. Tooltips and accessibility names are English; use graphics and need meters rather than long labels. Keyboard focus remains with the active desktop application. Hide/quit and a deliberate restart are available. Save and restore pet state and position locally.
+
+## Care and growth
+
+Four needs: moisture, light, energy and mood. Only a genuinely helpful care action counts as progress. Missing five consecutive scheduled care opportunities yellows one leaf; four additional missed opportunities (nine total) sheds one leaf. Losing the only leaf ends the game, requiring deliberate restart. At higher stages, shedding reduces the stage by one. Two consecutive qualifying care actions restore a yellow leaf before shedding. Successful care breaks the miss streak; a missed opportunity breaks the growth streak. Avoid punishing power-off/suspend; advance only active elapsed time and do not replay arbitrary downtime.
+
+Growth thresholds at stages 1–4: 5, 10, 15, and 20 consecutive qualifying care actions. Reaching a threshold exposes a tightly rolled new leaf; three more qualifying actions unfold it in visible steps and advance stage. At mature stage 5 the 25-action streak is a celebration, not an unauthorized sixth leaf. All core behavior is deterministic/testable. Durations and UX are tunable; no background network services.
+
+## Visuals and performance
+
+Five stages × sixteen moods; health warnings, shedding, recovery, game-over poster and 4×4 growth clips. Use the exact state IDs from the asset manifest. Short responses play once and return to current persistent state, ongoing moods loop. Decode only the active clip, with capped frame rate and pause when hidden. Preserve alpha and avoid rectangular input capture outside the character.
+
+## Release gates
+
+- Save/load robustness, no destructive recovery on corrupt data, restart intentional, tests for five/nine misses, four growth transitions, mature cap and anti-spam.
+- Verify all required asset paths decode with alpha and valid durations.
+- Build with pinned standard public dependencies; no absolute user paths, private files, credentials, state DB or build artifacts in Git.
+- Test real pointer drag/menu and at least one care action on supported Wayland. Document unsupported desktops; no false universal-Linux claim. macOS is future work.
