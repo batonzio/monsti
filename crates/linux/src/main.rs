@@ -81,6 +81,18 @@ fn layer(window:&gtk::ApplicationWindow,name:&str,monitor:Option<&gdk::Monitor>,
     window.set_monitor(monitor);
 }
 
+// A real non-empty GSK texture node is necessary while the gesture surface
+// remains mapped: opacity zero or a missing paintable can leave a compositor
+// displaying the previous buffer. The alpha=1 sentinel is visually negligible.
+fn blank_rgba()->Vec<u8>{
+    let mut pixels=vec![0;(PET_SIZE*PET_SIZE*4) as usize];
+    pixels[3]=1; pixels
+}
+fn blank_texture()->gdk::MemoryTexture{
+    let bytes=glib::Bytes::from_owned(blank_rgba());
+    gdk::MemoryTexture::new(PET_SIZE,PET_SIZE,gdk::MemoryFormat::R8g8b8a8,&bytes,PET_SIZE as usize*4)
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum ArtOwner { Original, Neither, Temporary }
 struct DragVisual {
@@ -94,6 +106,7 @@ struct Ui {
     sprite:gtk::ApplicationWindow,
     menu:gtk::ApplicationWindow,
     picture:gtk::Picture,
+    blank:gdk::MemoryTexture,
     grid:gtk::Grid,
     meters_box:GtkBox,
     meters:Vec<gtk::ProgressBar>,
@@ -119,6 +132,8 @@ struct Ui {
     art_owner:Cell<ArtOwner>,
     drag_timer:RefCell<Option<glib::SourceId>>,
     handoff_timer:RefCell<Option<glib::SourceId>>,
+    handoff_tick:RefCell<Option<gtk::TickCallbackId>>,
+    live_drag_disabled:Cell<bool>,
 }
 
 impl Ui {
@@ -178,10 +193,10 @@ impl Ui {
         let status=gtk::Label::new(None);status.add_css_class("warning");status.set_wrap(true);status.set_max_width_chars(28);status.set_visible(false);card.append(&status);
         let now=Instant::now();
         let this=Rc::new(Self{
-            app:app.clone(),sprite,menu,picture,grid,meters_box,meters,restart,confirm,status,
+            app:app.clone(),sprite,menu,picture,blank:blank_texture(),grid,meters_box,meters,restart,confirm,status,
             state:RefCell::new(state), state_path,pos_path,assets,position:Cell::new(position),monitor,layer_supported:supported,
             clip:RefCell::new(None),frame:Cell::new(0),animation_timer:RefCell::new(None),
-            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),
+            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),handoff_tick:RefCell::new(None),live_drag_disabled:Cell::new(false),
         });
         for (action,button) in action_buttons{
             let weak=Rc::downgrade(&this);button.connect_clicked(move |_|if let Some(ui)=weak.upgrade(){ui.care(action);});
@@ -232,6 +247,7 @@ impl Ui {
         self.cancel_drag();
         if !self.layer_supported {return}
         self.drag_origin.set(Some(self.position.get()));
+        self.live_drag_disabled.set(false);
         self.menu.set_visible(false);
     }
     fn queue_drag(self:&Rc<Self>,dx:f64,dy:f64){
@@ -239,7 +255,7 @@ impl Ui {
         if !self.layer_supported{return}
         let(w,h)=self.size();
         self.pending_drag.set(origin.drag_target(dx,dy,w,h));
-        if !self.sprite.is_mapped(){return}
+        if !self.sprite.is_mapped() || self.live_drag_disabled.get(){return}
         if self.drag_timer.borrow().is_some(){return}
         let weak=Rc::downgrade(self);
         *self.drag_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(16),move ||{
@@ -257,7 +273,7 @@ impl Ui {
         layer(&window,"monsti-drag",self.monitor.as_ref(),Layer::Top,self.layer_supported);
         if self.layer_supported{window.set_margin(Edge::Left,target.x);window.set_margin(Edge::Top,target.y);}
         let picture=gtk::Picture::new();picture.set_can_shrink(true);picture.set_can_target(false);
-        picture.set_size_request(PET_SIZE,PET_SIZE);window.set_child(Some(&picture));
+        picture.set_size_request(PET_SIZE,PET_SIZE);picture.set_paintable(Some(&self.blank));window.set_child(Some(&picture));
         window.connect_realize(|w|if let Some(surface)=w.surface(){surface.set_input_region(&gtk::cairo::Region::create());});
         let weak=Rc::downgrade(self);window.connect_map(move |w|{
             if let Some(surface)=w.surface(){surface.set_input_region(&gtk::cairo::Region::create());}
@@ -265,7 +281,7 @@ impl Ui {
         });
         let weak=Rc::downgrade(self);window.connect_unmap(move |_|{
             if let Some(ui)=weak.upgrade(){
-                if ui.drag_origin.get().is_some() && ui.drag_visual.borrow().is_some(){ui.cancel_drag();}
+                if ui.drag_origin.get().is_some() && ui.drag_visual.borrow().is_some(){ui.fallback_live();}
             }
         });
         let weak=Rc::downgrade(self);window.connect_close_request(move |_|{
@@ -277,7 +293,7 @@ impl Ui {
     fn move_drag_visual(self:&Rc<Self>){
         let Some(target)=self.pending_drag.get()else{return};
         let Some(origin)=self.drag_origin.get()else{return};
-        if !self.layer_supported || !self.sprite.is_mapped(){return}
+        if !self.layer_supported || !self.sprite.is_mapped() || self.live_drag_disabled.get(){return}
         if self.drag_visual.borrow().is_none(){
             if target==origin{return}
             self.create_drag_visual(target);
@@ -294,46 +310,75 @@ impl Ui {
     fn current_texture(&self)->Option<gdk::MemoryTexture>{
         self.clip.borrow().as_ref()?.frames.get(self.frame.get()).map(|frame|frame.texture.clone())
     }
-    /// At most one picture owns pixels. Clear both paintables before switching
-    /// the owner; clearing the original after the blank visual maps also keeps
-    /// its interactive surface and allocated gesture widget in place.
+    fn clear_picture(&self,picture:&gtk::Picture){
+        picture.set_opacity(1.);
+        picture.set_paintable(Some(&self.blank));
+        picture.queue_draw();
+    }
+    fn picture_is_blank(&self,picture:&gtk::Picture)->bool{
+        let blank:gdk::Paintable=self.blank.clone().upcast();
+        picture.paintable().is_some_and(|paintable|paintable==blank)
+    }
+    /// At most one picture owns visible artwork. Never leave a missing
+    /// paintable or opacity-zero node on a mapped drag surface: commit an
+    /// actual almost-transparent full-size texture instead.
     fn switch_art(&self,owner:ArtOwner){
-        self.picture.set_paintable(None::<&gdk::Paintable>);
-        if let Some(visual)=self.drag_visual.borrow().as_ref(){visual.picture.set_paintable(None::<&gdk::Paintable>);}
-        self.picture.set_opacity(if owner==ArtOwner::Original{1.}else{0.});
+        self.clear_picture(&self.picture);
+        if let Some(visual)=self.drag_visual.borrow().as_ref(){self.clear_picture(&visual.picture);}
         self.art_owner.set(owner);
         if let Some(texture)=self.current_texture(){self.paint(&texture);}
     }
     fn start_visual_handoff(self:&Rc<Self>){
-        if self.drag_origin.get().is_none() || self.drag_visual.borrow().is_none(){return}
+        if self.drag_origin.get().is_none() || self.drag_visual.borrow().is_none() || self.live_drag_disabled.get(){return}
         if self.art_owner.get()!=ArtOwner::Original{return}
-        // The temporary layer has mapped blank. Only now hide the source
-        // artwork, without hiding its window, and allow one paint interval.
         self.switch_art(ArtOwner::Neither);
         if let Some(timer)=self.handoff_timer.borrow_mut().take(){timer.remove();}
+        if let Some(tick)=self.handoff_tick.borrow_mut().take(){tick.remove();}
+        // Wait for two full GTK paint cycles before transferring artwork to the
+        // blank temporary layer. A timer alone does not establish a buffer
+        // redraw. Queue explicit drawing on both intervening frame ticks.
+        let ticks=Cell::new(0);
         let weak=Rc::downgrade(self);
-        *self.handoff_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(18),move ||{
-            if let Some(ui)=weak.upgrade(){
-                ui.handoff_timer.borrow_mut().take();
-                let mapped=ui.drag_visual.borrow().as_ref().is_some_and(|v|v.window.is_mapped());
-                if ui.drag_origin.get().is_some()&&mapped{ui.switch_art(ArtOwner::Temporary);}
-                else{ui.cancel_drag();}
-            }
+        *self.handoff_tick.borrow_mut()=Some(self.picture.add_tick_callback(move |picture,_|{
+            let Some(ui)=weak.upgrade()else{return glib::ControlFlow::Break};
+            let count=ticks.get()+1;ticks.set(count);
+            if count<3{picture.queue_draw();return glib::ControlFlow::Continue}
+            // Returning Break owns removal of this callback, not clear_drag_timers.
+            ui.handoff_tick.borrow_mut().take();
+            if let Some(timer)=ui.handoff_timer.borrow_mut().take(){timer.remove();}
+            let mapped=ui.drag_visual.borrow().as_ref().is_some_and(|v|v.window.is_mapped());
+            if ui.drag_origin.get().is_some()&&mapped{ui.switch_art(ArtOwner::Temporary);}
+            else{ui.fallback_live();}
+            glib::ControlFlow::Break
+        }));
+        // If a compositor stops providing frame clocks, never show two
+        // sprites. Fall back to the tested release-only interaction for this
+        // physical grab; the original drag origin is preserved.
+        let weak=Rc::downgrade(self);
+        *self.handoff_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(250),move ||{
+            if let Some(ui)=weak.upgrade(){ui.handoff_timer.borrow_mut().take();ui.fallback_live();}
         }));
     }
     fn discard_drag_visual(&self){
         let visual=self.drag_visual.borrow_mut().take();
         if let Some(visual)=visual{
-            visual.picture.set_paintable(None::<&gdk::Paintable>);
+            self.clear_picture(&visual.picture);
             visual.window.set_visible(false);visual.window.destroy();
         }
     }
     fn clear_drag_timers(&self){
         if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
         if let Some(timer)=self.handoff_timer.borrow_mut().take(){timer.remove();}
+        if let Some(tick)=self.handoff_tick.borrow_mut().take(){tick.remove();}
+    }
+    fn fallback_live(&self){
+        self.clear_drag_timers();self.live_drag_disabled.set(true);
+        self.switch_art(ArtOwner::Neither);
+        self.discard_drag_visual();
+        self.switch_art(ArtOwner::Original);
     }
     fn end_drag(self:&Rc<Self>,dx:f64,dy:f64){
-        self.clear_drag_timers();self.pending_drag.set(None);
+        self.clear_drag_timers();self.pending_drag.set(None);self.live_drag_disabled.set(false);
         let Some(origin)=self.drag_origin.take()else{return};
         let(w,h)=self.size();
         let target=origin.drag_target(dx,dy,w,h).unwrap_or(origin);
@@ -353,10 +398,11 @@ impl Ui {
         }else{self.switch_art(ArtOwner::Original);}
     }
     fn cancel_drag(&self){
-        self.clear_drag_timers();self.pending_drag.set(None);self.drag_origin.set(None);
-        if self.art_owner.get()!=ArtOwner::Original{self.switch_art(ArtOwner::Neither);}
+        self.clear_drag_timers();self.pending_drag.set(None);self.drag_origin.set(None);self.live_drag_disabled.set(false);
+        let switched=self.art_owner.get()!=ArtOwner::Original;
+        if switched{self.switch_art(ArtOwner::Neither);}
         self.discard_drag_visual();
-        self.switch_art(ArtOwner::Original);
+        if switched{self.switch_art(ArtOwner::Original);}
     }
     fn paint(&self,texture:&gdk::MemoryTexture){
         match self.art_owner.get(){
@@ -609,19 +655,30 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
             assert_eq!(visual.window.layer(),Layer::Top);
             assert_eq!(visual.window.keyboard_mode(),KeyboardMode::None);
             assert!(!visual.picture.can_target());
-            assert!(visual.picture.paintable().is_none());
+            assert!(ui.picture_is_blank(&visual.picture));
         }
         ui.switch_art(ArtOwner::Neither);
-        assert!(ui.picture.paintable().is_none()&&ui.picture.opacity()==0.);
+        assert!(ui.picture_is_blank(&ui.picture)&&ui.picture.opacity()==1.);
+        assert!(ui.picture_is_blank(&ui.drag_visual.borrow().as_ref().unwrap().picture));
         ui.switch_art(ArtOwner::Temporary);
-        assert!(ui.picture.paintable().is_none());
-        assert!(ui.drag_visual.borrow().as_ref().unwrap().picture.paintable().is_some());
+        assert!(ui.picture_is_blank(&ui.picture));
+        assert!(!ui.picture_is_blank(&ui.drag_visual.borrow().as_ref().unwrap().picture));
         let texture=ui.current_texture().unwrap();ui.paint(&texture);
-        assert!(ui.picture.paintable().is_none());
+        assert!(ui.picture_is_blank(&ui.picture));
         ui.cancel_drag();
-        assert!(ui.picture.paintable().is_some()&&ui.picture.opacity()==1.);
-        assert!(ui.drag_visual.borrow().is_none()&&ui.handoff_timer.borrow().is_none());
+        assert!(ui.picture.paintable().is_some()&&!ui.picture_is_blank(&ui.picture)&&ui.picture.opacity()==1.);
+        assert!(ui.drag_visual.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.handoff_tick.borrow().is_none());
         assert_eq!(ui.app.windows().len(),2);
+        // Fallback preserves the original pointer origin and only disables
+        // visual transfer for this grab. Release still applies one offset.
+        let before=ui.position.get();
+        ui.begin_drag();ui.create_drag_visual(before);ui.switch_art(ArtOwner::Neither);
+        ui.fallback_live();
+        assert_eq!(ui.drag_origin.get(),Some(before));
+        assert!(ui.live_drag_disabled.get()&&ui.drag_visual.borrow().is_none());
+        assert!(!ui.picture_is_blank(&ui.picture));
+        ui.end_drag(0.,0.);
+        assert_eq!(ui.position.get(),before);assert!(!ui.live_drag_disabled.get());
     }
     let (len,delays,cells)={
         let clip=ui.clip.borrow();let clip=clip.as_ref().expect("stage-one animation");
@@ -709,9 +766,20 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     ui.confirm.last_child().unwrap().downcast::<Button>().unwrap().emit_clicked();
     assert!(ui.grid.get_visible()&&!ui.restart.get_visible()&&!ui.confirm.get_visible());
     ui.stop();
-    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
+    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.handoff_tick.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
     println!("MONSTI_SMOKE_PASS frames={len} duration_ms={delays} alpha_cells={cells} menu={width}x{height} media={verified} timed loop/one-shot and terminal/restart verified; no mapping or state writes");
     Ok(())
+}
+
+#[cfg(test)]
+mod drag_buffer_tests{
+    use super::*;
+    #[test] fn blank_texture_forces_nonempty_but_invisible_render_node(){
+        let bytes=blank_rgba();
+        assert_eq!(bytes.len(),(PET_SIZE*PET_SIZE*4) as usize);
+        assert_eq!(bytes[3],1);
+        assert_eq!(bytes.iter().filter(|&&v|v!=0).count(),1);
+    }
 }
 
 fn main()->std::process::ExitCode{

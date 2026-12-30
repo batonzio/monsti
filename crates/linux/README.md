@@ -26,8 +26,9 @@ absolute development paths are embedded in the package manifest.
 - At rest one interactive 176×176 Overlay pet layer receives an alpha-shaped
   input region and never captures keyboard focus. While dragging, the
   original surface remains stationary and a temporary blank, input-transparent
-  Top layer maps. The original picture is cleared after that map; one short
-  paint interval later the temporary visual receives the current texture.
+  Top layer maps. The original picture is replaced by a real near-transparent full-size texture
+  after that map; two paint cycles and explicit redraws precede the temporary
+  artwork. If the frame clock stalls, the current drag falls back to release-only.
   Only one picture owns visible artwork. On release the temporary image is
   cleared and its layer destroyed; the exact final cumulative position is
   committed once to the real surface. Cancel restores the original position.
