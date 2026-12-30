@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Monsti
+Comment=An offline desktop plant companion
+Exec=monsti
+Icon=monsti
+Terminal=false
+Categories=Game;Amusement;
+StartupNotify=false

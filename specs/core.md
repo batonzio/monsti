@@ -2,7 +2,7 @@
 
 Portable Rust/Serde, deterministic and entirely offline. `monsti-core` exposes
 `PetState`, `Action`, `ActionOutcome`, `TickOutcome`, `Visual`, `Reaction` and
-`Needs`. It knows no GUI, assets, model, accounts, SDE or IVNM. All labels and
+`Needs`. It knows no GUI, assets, model or account services. All labels and
 messages are English.
 
 ## Active time and care
