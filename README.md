@@ -1,5 +1,9 @@
 # Monsti 🌱
 
+![Five stages of Monsti growth](docs/growth.png)
+
+![Illustrated care controls](docs/care-icons.png)
+
 A little plant that lives on your Linux desktop. Water it, give it light, play with it, and watch a tiny variegated Monstera grow into five leaves. Look after it: missed care turns one leaf yellow; continued neglect makes it fall.
 
 Monsti is offline and visual-first: hold the left mouse button to move your pet, right-click for illustrated care controls. No AI, telemetry, account, global key monitoring or network access. The portable Rust core is independent of the Linux adapter; other platforms are not part of this initial release.
@@ -26,4 +30,6 @@ The installer is user-local and does not change autostart. Launch Monsti from th
 
 ## Status
 
-Development release. Test and platform support are described in the release notes rather than assumed.
+**Early alpha.** Tested on Debian 13 with a layer-shell compositor. The Rust workspace passes 14 tests and the native GTK fixture decodes all 129 media files, checks animation timing, and verifies the reset confirmation. A live single-process pet surface has been observed. Manual pointer behavior on other compositors, multi-monitor hotplug and macOS are not yet certified. No autostart is installed.
+
+Developer context is searchable offline: see `knowledge/README.md` (stdlib-only retrieval, not part of the application runtime).
