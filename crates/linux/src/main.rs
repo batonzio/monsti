@@ -69,11 +69,11 @@ fn apply_css(){
 fn primary_monitor()->Option<gdk::Monitor>{
     gdk::Display::default()?.monitors().item(0)?.downcast().ok()
 }
-fn layer(window:&gtk::ApplicationWindow,name:&str,monitor:Option<&gdk::Monitor>,supported:bool){
+fn layer(window:&gtk::ApplicationWindow,name:&str,monitor:Option<&gdk::Monitor>,level:Layer,supported:bool){
     if !supported {return}
     window.init_layer_shell();
     window.set_namespace(Some(name));
-    window.set_layer(Layer::Overlay);
+    window.set_layer(level);
     window.set_anchor(Edge::Top,true);
     window.set_anchor(Edge::Left,true);
     window.set_exclusive_zone(-1);
@@ -121,18 +121,21 @@ impl Ui {
         let supported=allow_layer && gtk4_layer_shell::is_supported();
         let sprite=gtk::ApplicationWindow::builder().application(app).title("Monsti").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).hide_on_close(true).build();
         sprite.add_css_class("monsti-sprite");sprite.set_cursor_from_name(Some("default"));
-        layer(&sprite,"monsti-input",monitor.as_ref(),supported);
+        layer(&sprite,"monsti-input",monitor.as_ref(),Layer::Overlay,supported);
         // The input anchor is permanently transparent and never renders
         // artwork. It receives only the sprite's alpha-shaped pointer area.
         let input=GtkBox::new(Orientation::Vertical,0);
-        input.set_size_request(PET_SIZE,PET_SIZE);
+        input.set_size_request(PET_SIZE,PET_SIZE);input.set_can_target(true);
         input.set_tooltip_text(Some("Monsti — drag with left mouse; right click for care"));
         sprite.set_child(Some(&input));
         // Exactly one visible sprite at all times. Its layer is pointer
         // transparent and can move independently of the stationary grab anchor.
         let visual=gtk::ApplicationWindow::builder().application(app).title("Monsti").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).hide_on_close(true).build();
         visual.add_css_class("monsti-sprite");visual.set_focusable(false);
-        layer(&visual,"monsti-pet",monitor.as_ref(),supported);
+        // The input anchor is higher than the empty-input artwork. This
+        // does not depend on same-layer ordering or whether the compositor
+        // searches lower sibling surfaces when the top sibling rejects input.
+        layer(&visual,"monsti-pet",monitor.as_ref(),Layer::Top,supported);
         let artwork=gtk::Picture::new();
         artwork.set_can_shrink(true);artwork.set_can_target(false);
         artwork.set_size_request(PET_SIZE,PET_SIZE);visual.set_child(Some(&artwork));
@@ -144,7 +147,7 @@ impl Ui {
         });
         let menu=gtk::ApplicationWindow::builder().application(app).title("Monsti care").decorated(false).resizable(false).default_width(MENU_WIDTH).hide_on_close(true).build();
         menu.add_css_class("monsti-menu");menu.set_cursor_from_name(Some("default"));
-        layer(&menu,"monsti-actions",monitor.as_ref(),supported);
+        layer(&menu,"monsti-actions",monitor.as_ref(),Layer::Overlay,supported);
         let card=GtkBox::new(Orientation::Vertical,7);card.add_css_class("monsti-card");
         menu.set_child(Some(&card));
         let grid=gtk::Grid::builder().row_spacing(4).column_spacing(4).column_homogeneous(true).row_homogeneous(true).build();
@@ -486,6 +489,10 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         assert_eq!(ui.sprite.keyboard_mode(),KeyboardMode::None);
         assert_eq!(ui.menu.keyboard_mode(),KeyboardMode::None);
         assert_eq!(ui.visual.keyboard_mode(),KeyboardMode::None);
+        assert_eq!(ui.sprite.layer(),Layer::Overlay);
+        assert_eq!(ui.visual.layer(),Layer::Top);
+        assert_eq!(ui.menu.layer(),Layer::Overlay);
+        assert!(ui.input.can_target());
         let original=ui.position.get();
         let (w,h)=ui.size();
         let offset_x=if original.x>40{-40.}else{40.};

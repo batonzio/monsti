@@ -25,7 +25,9 @@ absolute development paths are embedded in the package manifest.
 
 - The visible 176×176 pet layer has an empty input region and no keyboard
   focus. A matching fully transparent input anchor receives an alpha-shaped
-  pointer region. Left drag moves only the single artwork from an immutable
+  pointer region. The input anchor is Overlay and the artwork is Top: this
+  avoids relying on same-layer ordering or compositor sibling hit testing.
+  Left drag moves only the single artwork from an immutable
   surface-local press origin; the input anchor remains stationary until
   release, when its margin commits once. No temporary preview, duplicate
   image, or visual handoff is drawn. Cancel returns the same artwork to the
