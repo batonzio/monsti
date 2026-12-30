@@ -21,9 +21,20 @@ fn mood(stage: u8, id: &str, once: bool) -> ClipSpec {
 fn health(stage: u8, id: &str, once: bool) -> ClipSpec {
     ClipSpec { path: format!("health/stage-{}/{id}.gif",stage.clamp(1,5)).into(), once }
 }
-fn growth(from:u8,step:u8,once:bool)->ClipSpec{
+/// Persistent growth phases are real saved care progress, not animation clocks.
+/// A single PNG means no timer and no replay after startup/restore.
+fn growth_still(from:u8,step:u8)->ClipSpec{
     let from=from.clamp(1,4);
-    ClipSpec{path:format!("growth/growth-{from}-to-{}/step-{}.gif",from+1,step.min(3)).into(),once}
+    ClipSpec{path:format!("growth/growth-{from}-to-{}/step-{}.png",from+1,step.min(2)).into(),once:false}
+}
+/// Only a qualifying action that actually increments the leaf stage may
+/// select the final unfolding clip. It ends on the new healthy plant once.
+fn growth_finish(from:u8)->ClipSpec{
+    let from=from.clamp(1,4);
+    ClipSpec{path:format!("growth/growth-{from}-to-{}/step-3.gif",from+1).into(),once:true}
+}
+pub fn is_growth_finish(spec:&ClipSpec)->bool{
+    spec.once&&(1..=4).any(|from|*spec==growth_finish(from))
 }
 fn dead() -> ClipSpec { ClipSpec {path:"game-over.png".into(), once:false} }
 
@@ -32,7 +43,7 @@ pub fn base(state: &PetState) -> ClipSpec {
     match state.visual() {
         Visual::Healthy => mood(stage,"idle",false),
         Visual::Yellow => health(stage,if state.missed()>=(monsti_core::YELLOW_AT+monsti_core::SHED_AT)/2{"severe"}else{"yellow"},false),
-        Visual::Unfolding => growth(stage,state.unfold_progress().unwrap_or(0),false),
+        Visual::Unfolding => growth_still(stage,state.unfold_progress().unwrap_or(0)),
         Visual::GameOver => dead(),
         Visual::Celebration => mood(stage,"idle",false),
     }
@@ -41,6 +52,9 @@ pub fn reaction(state: &PetState, r: Reaction) -> ClipSpec {
     let stage=state.stage();
     if state.is_game_over() { return dead(); }
     if state.is_yellow() && r!=Reaction::Shed { return base(state); }
+    // Do not hide a partially grown leaf on inspect, redundant care or an
+    // intermediate qualifying milestone. Keep the saved visual phase stable.
+    if state.visual()==Visual::Unfolding { return base(state); }
     match r {
         Reaction::Watered => mood(stage,"satisfied",true),
         Reaction::Sunbathed => mood(stage,"happy",true),
@@ -51,8 +65,8 @@ pub fn reaction(state: &PetState, r: Reaction) -> ClipSpec {
         Reaction::Slept => mood(stage,"sleep",true),
         Reaction::Inspected => mood(stage,"curious",true),
         Reaction::NoNeed => mood(stage,"annoyed",true),
-        Reaction::Unfolding => growth(stage,state.unfold_progress().unwrap_or(0),true),
-        Reaction::Grew => growth(stage.saturating_sub(1),3,true),
+        Reaction::Unfolding => base(state),
+        Reaction::Grew => growth_finish(stage.saturating_sub(1)),
         Reaction::Recovered => health(stage,"recover",true),
         Reaction::Celebration => mood(stage,"celebrate",true),
         Reaction::Yellowed => health(stage,"yellow",false),
@@ -159,6 +173,46 @@ mod tests {
         assert_eq!(next_frame(2,3,true),None);
         assert_eq!(next_frame(2,3,false),Some(0));
         assert_eq!(next_frame(0,0,false),None);
+    }
+    fn care_once(state:&mut PetState)->Reaction {
+        use monsti_core::{Action, NEED_DECAY_PERIOD_SECS};
+        for _ in 0..=20 {
+            for action in [Action::Water,Action::Sun,Action::Shade,Action::Mist,Action::Pet,Action::Play,Action::Sleep] {
+                let out=state.perform(action);
+                if out.qualifying {return out.reaction}
+            }
+            state.tick(NEED_DECAY_PERIOD_SECS);
+        }
+        panic!("no genuine care available");
+    }
+    #[test] fn stable_growth_phases_and_final_reaction_for_all_stages(){
+        let mut state=PetState::new();
+        for from in 1..5 {
+            for _ in 0..state.growth_target() {care_once(&mut state);}
+            for step in 0..=2 {
+                let expected=ClipSpec{path:format!("growth/growth-{from}-to-{}/step-{step}.png",from+1).into(),once:false};
+                assert_eq!(state.unfold_progress(),Some(step));
+                assert_eq!(base(&state),expected);
+                assert_eq!(reaction(&state,Reaction::Unfolding),expected);
+                assert_eq!(reaction(&state,Reaction::Inspected),expected);
+                assert_eq!(reaction(&state,Reaction::NoNeed),expected);
+                // Serialization/recovery of a saved phase never emits or
+                // guesses a one-shot growth event.
+                let restored:PetState=serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                assert_eq!(base(&restored),expected);
+                state=restored;
+                let event=care_once(&mut state);
+                if step<2 {assert_eq!(event,Reaction::Unfolding);}
+                else {
+                    assert_eq!(event,Reaction::Grew);
+                    let final_clip=reaction(&state,event);
+                    assert_eq!(final_clip,ClipSpec{path:format!("growth/growth-{from}-to-{}/step-3.gif",from+1).into(),once:true});
+                    assert_eq!(next_frame(23,24,final_clip.once),None);
+                    assert_eq!(base(&state),mood(from+1,"idle",false));
+                    assert_eq!(base(&state),base(&serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap()));
+                }
+            }
+        }
     }
     #[test] fn stage_paths_are_bounded(){
         assert_eq!(mood(0,"idle",false).path,PathBuf::from("moods/stage-1/idle.gif"));

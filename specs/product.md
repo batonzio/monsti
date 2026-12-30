@@ -8,11 +8,11 @@ A clean transparent plant companion with no chat, no assistant, no model provide
 
 Four needs: moisture, light, energy and mood. Only a genuinely helpful care action counts as progress. Missing five consecutive scheduled care opportunities yellows one leaf; four additional missed opportunities (nine total) sheds one leaf. Losing the only leaf ends the game, requiring deliberate restart. At higher stages, shedding reduces the stage by one. Two consecutive qualifying care actions restore a yellow leaf before shedding. Successful care breaks the miss streak; a missed opportunity breaks the growth streak. Avoid punishing power-off/suspend; advance only active elapsed time and do not replay arbitrary downtime.
 
-Growth thresholds at stages 1–4: 5, 10, 15, and 20 consecutive qualifying care actions. Reaching a threshold exposes a tightly rolled new leaf; three more qualifying actions unfold it in visible steps and advance stage. At mature stage 5 the 25-action streak is a celebration, not an unauthorized sixth leaf. All core behavior is deterministic/testable. Durations and UX are tunable; no background network services.
+Growth thresholds at stages 1–4: 5, 10, 15, and 20 consecutive qualifying care actions. Reaching a threshold exposes a tightly rolled new leaf; the first two additional qualifying actions display the saved opening phases as stable sprites. The third additional action advances the stage and plays one final unfolding animation, never replayed on startup. At mature stage 5 the 25-action streak is a celebration, not an unauthorized sixth leaf. All core behavior is deterministic/testable. Durations and UX are tunable; no background network services.
 
 ## Visuals and performance
 
-Five stages × sixteen moods; health warnings, shedding, recovery, game-over poster and 4×4 growth clips. Use the exact state IDs from the asset manifest. Short responses play once and return to current persistent state, ongoing moods loop. Decode only the active clip, with capped frame rate and pause when hidden. Preserve alpha and avoid rectangular input capture outside the character.
+Five stages × sixteen moods; health warnings, shedding, recovery, game-over poster and four growth transitions, each with three persistent static phases and one final one-shot animated clip. Use the exact state IDs from the asset manifest. Short responses play once and return to current persistent state, ongoing moods loop. Decode only the active clip, with capped frame rate and pause when hidden. Preserve alpha and avoid rectangular input capture outside the character.
 
 ## Release gates
 

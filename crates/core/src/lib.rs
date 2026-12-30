@@ -106,6 +106,10 @@ impl PetState {
     pub fn leaf_count(&self) -> u8 { if self.game_over { 0 } else { self.stage } }
     pub fn missed(&self) -> u8 { self.missed }
     pub fn care_streak(&self) -> u8 { self.care_streak }
+    /// Persistent visual phases 0 (new bud), 1 (opening), 2 (partially
+    /// unfolded); these are care progress, not playback positions. Stage
+    /// advances on the next qualifying action after phase 2. That action
+    /// returns Grew exactly once; reloading the saved state emits no event.
     pub fn unfold_progress(&self) -> Option<u8> { self.unfold_progress }
     pub fn is_yellow(&self) -> bool { self.yellow }
     pub fn is_game_over(&self) -> bool { self.game_over }
@@ -464,6 +468,31 @@ mod tests {
         assert_eq!(state.care_streak(), 25);
         assert_eq!(state.visual(), Visual::Celebration);
         assert!(state.validate().is_ok());
+    }
+
+    #[test]
+    fn restored_partial_leaf_is_stable_until_final_qualifying_action() {
+        let mut state=PetState::new();
+        for _ in 0..5 {care_once(&mut state);}
+        assert_eq!(state.unfold_progress(),Some(0));
+        for phase in 1..=2 {
+            assert_eq!(care_once(&mut state).reaction,Reaction::Unfolding);
+            assert_eq!(state.unfold_progress(),Some(phase));
+        }
+        let bytes=serde_json::to_vec(&state).unwrap();
+        let mut restored:PetState=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored,state);
+        assert!(restored.validate().is_ok());
+        assert_eq!(restored.stage(),1);
+        assert_eq!(restored.care_streak(),5);
+        assert!(!restored.perform(Action::Inspect).qualifying);
+        assert_eq!(restored.unfold_progress(),Some(2));
+        let result=care_once(&mut restored);
+        assert_eq!(result.reaction,Reaction::Grew);
+        assert_eq!(restored.stage(),2);
+        assert_eq!(restored.unfold_progress(),None);
+        assert_ne!(restored.perform(Action::Inspect).reaction,Reaction::Grew);
+        assert_ne!(care_once(&mut restored).reaction,Reaction::Grew);
     }
 
     #[test]

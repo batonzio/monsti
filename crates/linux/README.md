@@ -39,7 +39,7 @@ absolute development paths are embedded in the package manifest.
   or quit via the footer icons. Neither layer takes keyboard focus.
 - While hidden, no animation, active-time tick or visible sprite textures
   remain. While mapped, actual GIF frame durations drive one-shot reactions
-  and idle/growth/health loops; only the current decoded clip lives in memory.
+  and idle/health loops; growth phases are stable single-frame PNGs. The final leaf animation plays once on the qualifying stage-advance and returns to healthy idle; only the current decoded clip lives in memory.
   Active seconds exclude large scheduler gaps rather than inferring offline
   neglect. State and position persist locally under XDG state. Corrupt game
   state is reported without replacing it.

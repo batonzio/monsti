@@ -19,7 +19,10 @@ def main():
     assert manifest['schema']==1 and manifest['sprite_size']==SIZE and manifest['icon_size']==ICON_SIZE
     expected={f'moods/stage-{n}/{state}.gif' for n in range(1,6) for state in MOODS}
     expected|={f'health/stage-{n}/{state}.gif' for n in range(1,6) for state in HEALTH}
-    expected|={f'growth/growth-{n}-to-{n+1}/step-{step}.gif' for n in range(1,5) for step in range(4)}
+    expected|={f'growth/growth-{n}-to-{n+1}/step-{step}.png' for n in range(1,5) for step in range(3)}
+    expected|={f'growth/growth-{n}-to-{n+1}/step-3.gif' for n in range(1,5)}
+    assert all(manifest['assets'][f'growth/growth-{n}-to-{n+1}/step-{step}.png']['playback']=='still' for n in range(1,5) for step in range(3))
+    assert all(manifest['assets'][f'growth/growth-{n}-to-{n+1}/step-3.gif']['playback']=='reaction' for n in range(1,5))
     expected|={f'growth/growth-{n}-to-{n+1}/transition.gif' for n in range(1,5)}
     expected|={f'actions/{action}.png' for action in ACTIONS}|{'game-over.png'}
     assert expected==set(manifest['assets'])

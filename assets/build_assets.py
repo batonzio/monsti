@@ -150,15 +150,16 @@ def main() -> None:
                 add(z,f'Monsti-Growth-Health/animated/stage-{stage}/{state}.webp',f'health/stage-{stage}/{state}.gif','health','cycle' if state in ('yellow','severe') else 'reaction')
         for stage in range(1,5):
             key=f'growth-{stage}-to-{stage+1}'
-            for step in range(4):
-                add(z,f'Monsti-Growth-Health/animated/{key}/step-{step}.webp',f'growth/{key}/step-{step}.gif','growth-step','cycle')
+            for step in range(3):
+                add(z,f'Monsti-Growth-Health/static/{key}/step-{step}.png',f'growth/{key}/step-{step}.png','growth-still','still')
+            add(z,f'Monsti-Growth-Health/animated/{key}/step-3.webp',f'growth/{key}/step-3.gif','growth-step','reaction')
         add(z,'Monsti-Growth-Health/static/game-over.png','game-over.png','game-over','still')
     print('Growth and health verified.',flush=True)
     with open_source(args.actions,'actions') as z:
         for action in ACTIONS:
             add(z,f'Monsti-Actions/icons/{action}.png',f'actions/{action}.png','action','still',ICON_SIZE)
-    manifest['counts']={k:sum(a['kind']==k for a in manifest['assets'].values()) for k in ('mood','health','growth-step','transition','action','game-over')}
-    assert manifest['counts']=={'mood':80,'health':20,'growth-step':16,'transition':4,'action':8,'game-over':1}
+    manifest['counts']={k:sum(a['kind']==k for a in manifest['assets'].values()) for k in ('mood','health','growth-still','growth-step','transition','action','game-over')}
+    assert manifest['counts']=={'mood':80,'health':20,'growth-still':12,'growth-step':4,'transition':4,'action':8,'game-over':1}
     (output/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=True,sort_keys=True)+'\n',encoding='utf-8')
     print(json.dumps({'counts':manifest['counts'],'bytes':sum(a['bytes'] for a in manifest['assets'].values())}),flush=True)
 

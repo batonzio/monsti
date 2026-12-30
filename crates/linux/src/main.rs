@@ -476,7 +476,11 @@ impl Ui {
         self.picture.set_tooltip_text(Some(result.message));
         self.update_menu();
         let spec=animation::reaction(&self.state.borrow(),result.reaction);
-        self.set_clip(spec,true);
+        // Keep the already triggered final leaf animation intact through
+        // subsequent clicks; they still update care and persist normally.
+        // Another Grew event can select its own transition, never replay the old one.
+        let finishing=self.clip.borrow().as_ref().is_some_and(|c|animation::is_growth_finish(&c.spec));
+        if !finishing || result.reaction==monsti_core::Reaction::Grew {self.set_clip(spec,true);}
         if result.changed{self.persist_state();}
         if !self.state.borrow().is_game_over(){self.start_tick();}
     }
@@ -632,6 +636,38 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     smoke_play(&ui,reaction_len);
     assert_eq!(ui.frame.get(),0);
     assert_eq!(ui.clip.borrow().as_ref().unwrap().spec.path,PathBuf::from("moods/stage-1/idle.gif"),"one-shot must return to idle");
+    // Simulate the precise persisted stage-one partial leaf with real core
+    // care events, not the owner's state or clock. Restored phase has no loop.
+    let qualify=|state:&mut PetState| {
+        for _ in 0..=20 {
+            for (action,_,_) in ACTIONS {
+                let out=state.perform(action);
+                if out.qualifying {return out}
+            }
+            state.tick(monsti_core::NEED_DECAY_PERIOD_SECS);
+        }
+        panic!("no genuine care available");
+    };
+    let mut growing=PetState::new();for _ in 0..7 {qualify(&mut growing);}
+    assert_eq!(growing.unfold_progress(),Some(2));
+    *ui.state.borrow_mut()=serde_json::from_slice(&serde_json::to_vec(&growing)?)?;
+    ui.set_base();
+    {let c=ui.clip.borrow();let c=c.as_ref().unwrap();assert_eq!(c.spec.path,PathBuf::from("growth/growth-1-to-2/step-2.png"));assert_eq!(c.frames.len(),1);assert!(!c.spec.once);}
+    assert!(ui.animation_timer.borrow().is_none());
+    let grew=qualify(&mut ui.state.borrow_mut());
+    assert_eq!(grew.reaction,monsti_core::Reaction::Grew);
+    ui.set_clip(animation::reaction(&ui.state.borrow(),grew.reaction),true);
+    let finish_len=ui.clip.borrow().as_ref().unwrap().frames.len();
+    assert!(animation::is_growth_finish(&ui.clip.borrow().as_ref().unwrap().spec));
+    ui.advance_frame();let frame_before_inspect=ui.frame.get();
+    ui.care(Action::Inspect);assert_eq!(ui.frame.get(),frame_before_inspect);
+    assert!(animation::is_growth_finish(&ui.clip.borrow().as_ref().unwrap().spec));
+    smoke_play(&ui,finish_len-1);
+    assert_eq!(ui.clip.borrow().as_ref().unwrap().spec.path,PathBuf::from("moods/stage-2/idle.gif"));
+    assert_eq!(ui.state.borrow().stage(),2);
+    ui.set_base();assert!(!animation::is_growth_finish(&ui.clip.borrow().as_ref().unwrap().spec));
+    println!("MONSTI_GROWTH_SMOKE_PASS restored still; final once; inspect does not replay; next stage idle");
+    *ui.state.borrow_mut()=PetState::new();ui.set_base();
     let width=ui.menu.child().unwrap().measure(Orientation::Horizontal,-1).1;
     let height=ui.menu.child().unwrap().measure(Orientation::Vertical,MENU_WIDTH).1;
     assert!(width<=MENU_WIDTH+16&&height<=MENU_HEIGHT+16,"menu geometry {width}x{height}");
@@ -649,8 +685,12 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         }
     }
     for from in 1..5{
-        for name in ["step-0","step-1","step-2","step-3","transition"]{
-            let spec=animation::ClipSpec{path:format!("growth/growth-{from}-to-{}/{name}.gif",from+1).into(),once:false};
+        for name in ["step-0","step-1","step-2"]{
+            let spec=animation::ClipSpec{path:format!("growth/growth-{from}-to-{}/{name}.png",from+1).into(),once:false};
+            assert_eq!(animation::load(&assets,spec)?.frames.len(),1);verified+=1;
+        }
+        for name in ["step-3","transition"]{
+            let spec=animation::ClipSpec{path:format!("growth/growth-{from}-to-{}/{name}.gif",from+1).into(),once:true};
             assert!(animation::load(&assets,spec)?.frames.len()>1);verified+=1;
         }
     }
