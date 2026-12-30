@@ -1,5 +1,6 @@
 mod animation;
 mod position;
+mod cursor;
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*, Align, Box as GtkBox, Button, Orientation};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -101,6 +102,12 @@ struct DragVisual {
     position:Cell<Position>,
 }
 
+struct NativeDrag {
+    session:cursor::CursorSession,
+    anchor:cursor::CursorAnchor,
+    started:Instant,
+}
+
 struct Ui {
     app:gtk::Application,
     sprite:gtk::ApplicationWindow,
@@ -134,6 +141,10 @@ struct Ui {
     handoff_timer:RefCell<Option<glib::SourceId>>,
     handoff_tick:RefCell<Option<gtk::TickCallbackId>>,
     live_drag_disabled:Cell<bool>,
+    native_drag:RefCell<Option<NativeDrag>>,
+    native_timer:RefCell<Option<glib::SourceId>>,
+    native_latched:Cell<bool>,
+    wind_delta:Cell<Option<(f64,f64)>>,
 }
 
 impl Ui {
@@ -196,7 +207,7 @@ impl Ui {
             app:app.clone(),sprite,menu,picture,blank:blank_texture(),grid,meters_box,meters,restart,confirm,status,
             state:RefCell::new(state), state_path,pos_path,assets,position:Cell::new(position),monitor,layer_supported:supported,
             clip:RefCell::new(None),frame:Cell::new(0),animation_timer:RefCell::new(None),
-            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),handoff_tick:RefCell::new(None),live_drag_disabled:Cell::new(false),
+            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),pending_drag:Cell::new(None),drag_visual:RefCell::new(None),art_owner:Cell::new(ArtOwner::Original),drag_timer:RefCell::new(None),handoff_timer:RefCell::new(None),handoff_tick:RefCell::new(None),live_drag_disabled:Cell::new(false),native_drag:RefCell::new(None),native_timer:RefCell::new(None),native_latched:Cell::new(false),wind_delta:Cell::new(None),
         });
         for (action,button) in action_buttons{
             let weak=Rc::downgrade(&this);button.connect_clicked(move |_|if let Some(ui)=weak.upgrade(){ui.care(action);});
@@ -227,7 +238,7 @@ impl Ui {
         });
         this.picture.add_controller(click);
         let drag=gtk::GestureDrag::new();drag.set_button(gdk::BUTTON_PRIMARY);
-        let weak=Rc::downgrade(&this);drag.connect_drag_begin(move |_,_,_|if let Some(ui)=weak.upgrade(){ui.begin_drag();});
+        let weak=Rc::downgrade(&this);drag.connect_drag_begin(move |_,x,y|if let Some(ui)=weak.upgrade(){ui.begin_drag(x,y);});
         let weak=Rc::downgrade(&this);drag.connect_drag_update(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.queue_drag(dx,dy);});
         let weak=Rc::downgrade(&this);drag.connect_drag_end(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.end_drag(dx,dy);});
         let weak=Rc::downgrade(&this);drag.connect_cancel(move |_,_|if let Some(ui)=weak.upgrade(){ui.cancel_drag();});
@@ -243,19 +254,114 @@ impl Ui {
         let(w,h)=self.size();let p=pos.clamped(w,h,PET_SIZE,PET_SIZE);self.position.set(p);
         if self.layer_supported {self.sprite.set_margin(Edge::Left,p.x);self.sprite.set_margin(Edge::Top,p.y);}
     }
-    fn begin_drag(&self){
+    fn begin_drag(self:&Rc<Self>,x:f64,y:f64){
         self.cancel_drag();
         if !self.layer_supported {return}
         self.drag_origin.set(Some(self.position.get()));
-        self.live_drag_disabled.set(false);
+        self.live_drag_disabled.set(false);self.wind_delta.set(Some((0.,0.)));
         self.menu.set_visible(false);
+        if self.sprite.is_mapped(){self.start_native_drag(x,y);}
+    }
+    fn start_native_drag(self:&Rc<Self>,x:f64,y:f64){
+        let Some(path)=cursor::session_socket()else{return};
+        let Some(monitor)=self.monitor.as_ref()else{return};
+        let Some(output)=monitor.connector()else{return};
+        let geometry=monitor.geometry();
+        let Some(origin)=self.drag_origin.get()else{return};
+        let Some(anchor)=cursor::CursorAnchor::new(origin,(geometry.x(),geometry.y()),(x,y),output.to_string())else{return};
+        let Ok(session)=cursor::CursorSession::start(path)else{return};
+        *self.native_drag.borrow_mut()=Some(NativeDrag{session,anchor,started:Instant::now()});
+        let weak=Rc::downgrade(self);
+        *self.native_timer.borrow_mut()=Some(glib::timeout_add_local(Duration::from_millis(17),move ||{
+            let Some(ui)=weak.upgrade()else{return glib::ControlFlow::Break};
+            if ui.poll_native_drag(){glib::ControlFlow::Continue}
+            else{ui.native_timer.borrow_mut().take();glib::ControlFlow::Break}
+        }));
+    }
+    fn poll_native_drag(self:&Rc<Self>)->bool{
+        if self.drag_origin.get().is_none(){self.native_drag.borrow_mut().take();return false}
+        let (sample,ended,expired,anchor)={
+            let native=self.native_drag.borrow();
+            let Some(native)=native.as_ref()else{return false};
+            let(sample,ended)=native.session.drain();
+            (sample,ended,native.started.elapsed()>Duration::from_millis(120),native.anchor.clone())
+        };
+        let mut valid=false;
+        if let Some(sample)=sample.as_ref(){
+            let(w,h)=self.size();
+            if let Some((target,dx,dy))=anchor.target(sample,w,h){
+                self.native_latched.set(true);valid=true;
+                if target!=self.position.get(){self.set_position(target);}
+                self.update_wind(dx,dy);
+            }
+        }
+        let failed=ended||(sample.is_some()&&!valid)||(!self.native_latched.get()&&expired);
+        if failed{
+            self.native_drag.borrow_mut().take();
+            if !self.native_latched.get(){
+                // No native sample was ever accepted, so the real surface is
+                // still stationary. The existing portable path is safe here.
+                self.move_drag_visual();
+            }
+            // Once native movement engaged, freeze the most recent absolute
+            // position through release. Never mix in GTK-local offsets.
+            return false
+        }
+        true
+    }
+    fn finish_native_drag(&self)->bool{
+        if let Some(timer)=self.native_timer.borrow_mut().take(){timer.remove();}
+        let native=self.native_drag.borrow_mut().take();
+        if let Some(native)=native{
+            native.session.stop();
+            // Drain only already available replies from the active grab; no
+            // fresh cursor request is made after button release.
+            let(sample,_)=native.session.drain();
+            if let Some(sample)=sample{
+                let(w,h)=self.size();
+                if let Some((target,_,_))=native.anchor.target(&sample,w,h){
+                    self.native_latched.set(true);
+                    if target!=self.position.get(){self.set_position(target);}
+                }
+            }
+        }
+        self.native_latched.replace(false)
+    }
+    fn cancel_native_drag(&self){
+        if let Some(timer)=self.native_timer.borrow_mut().take(){timer.remove();}
+        self.native_drag.borrow_mut().take();
+        if self.native_latched.replace(false){
+            if let Some(origin)=self.drag_origin.get(){self.set_position(origin);}
+        }
+    }
+    fn update_wind(self:&Rc<Self>,dx:f64,dy:f64){
+        let(x,y)=self.wind_delta.get().unwrap_or((0.,0.));
+        let(mx,my)=(dx-x,dy-y);
+        if !mx.is_finite()||!my.is_finite()||mx.abs().max(my.abs())<2.{return}
+        self.wind_delta.set(Some((dx,dy)));
+        // A final growth reveal must finish exactly once; a drag may not
+        // replace it, restart it or advance core care state.
+        let final_growth=self.clip.borrow().as_ref().is_some_and(|clip|clip.spec.once&&clip.spec.path.extension().is_some_and(|v|v=="gif")&&clip.spec.path.starts_with("growth")&&clip.spec.path.file_name().is_some_and(|v|v=="step-3.gif"));
+        if final_growth{return}
+        let spec=animation::drag_clip(&self.state.borrow(),mx,my);
+        if spec.path.starts_with("drag"){
+            self.set_clip(spec,false);
+        }
+    }
+    fn end_wind(self:&Rc<Self>){
+        self.wind_delta.set(None);
+        let wind=self.clip.borrow().as_ref().is_some_and(|clip|clip.spec.path.starts_with("drag"));
+        if wind{self.set_base();}
     }
     fn queue_drag(self:&Rc<Self>,dx:f64,dy:f64){
         let Some(origin)=self.drag_origin.get()else{return};
-        if !self.layer_supported{return}
+        if !self.layer_supported || self.native_latched.get(){return}
         let(w,h)=self.size();
         self.pending_drag.set(origin.drag_target(dx,dy,w,h));
-        if !self.sprite.is_mapped() || self.live_drag_disabled.get(){return}
+        self.update_wind(dx,dy);
+        // Initial native query is asynchronous. Do not map the portable
+        // visual while that decision is pending.
+        if self.native_drag.borrow().is_some() || !self.sprite.is_mapped() || self.live_drag_disabled.get(){return}
         if self.drag_timer.borrow().is_some(){return}
         let weak=Rc::downgrade(self);
         *self.drag_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(16),move ||{
@@ -293,7 +399,7 @@ impl Ui {
     fn move_drag_visual(self:&Rc<Self>){
         let Some(target)=self.pending_drag.get()else{return};
         let Some(origin)=self.drag_origin.get()else{return};
-        if !self.layer_supported || !self.sprite.is_mapped() || self.live_drag_disabled.get(){return}
+        if !self.layer_supported || !self.sprite.is_mapped() || self.live_drag_disabled.get() || self.native_drag.borrow().is_some() || self.native_latched.get(){return}
         if self.drag_visual.borrow().is_none(){
             if target==origin{return}
             self.create_drag_visual(target);
@@ -378,8 +484,13 @@ impl Ui {
         self.switch_art(ArtOwner::Original);
     }
     fn end_drag(self:&Rc<Self>,dx:f64,dy:f64){
+        let native=self.finish_native_drag();
         self.clear_drag_timers();self.pending_drag.set(None);self.live_drag_disabled.set(false);
-        let Some(origin)=self.drag_origin.take()else{return};
+        let Some(origin)=self.drag_origin.take()else{self.end_wind();return};
+        if native{
+            if self.position.get()!=origin{self.persist_position();}
+            self.end_wind();return
+        }
         let(w,h)=self.size();
         let target=origin.drag_target(dx,dy,w,h).unwrap_or(origin);
         let switched=self.art_owner.get()!=ArtOwner::Original;
@@ -396,13 +507,15 @@ impl Ui {
                 if let Some(ui)=weak.upgrade(){ui.handoff_timer.borrow_mut().take();ui.switch_art(ArtOwner::Original);}
             }));
         }else{self.switch_art(ArtOwner::Original);}
+        self.end_wind();
     }
-    fn cancel_drag(&self){
-        self.clear_drag_timers();self.pending_drag.set(None);self.drag_origin.set(None);self.live_drag_disabled.set(false);
+    fn cancel_drag(self:&Rc<Self>){
+        self.cancel_native_drag();self.clear_drag_timers();self.pending_drag.set(None);self.drag_origin.set(None);self.live_drag_disabled.set(false);
         let switched=self.art_owner.get()!=ArtOwner::Original;
         if switched{self.switch_art(ArtOwner::Neither);}
         self.discard_drag_visual();
         if switched{self.switch_art(ArtOwner::Original);}
+        self.end_wind();
     }
     fn paint(&self,texture:&gdk::MemoryTexture){
         match self.art_owner.get(){
@@ -560,13 +673,14 @@ impl Ui {
         self.schedule_frame();
         self.start_tick();
     }
-    fn stop(&self){
+    fn stop(self:&Rc<Self>){
         self.stop_animation();
         if let Some(timer)=self.tick_timer.borrow_mut().take(){timer.remove();}
         self.cancel_drag();
+        self.stop_animation();
         self.persist_state();self.persist_position();
     }
-    fn hide(&self){
+    fn hide(self:&Rc<Self>){
         let mapped=self.sprite.is_mapped();
         self.menu.set_visible(false);self.sprite.set_visible(false);
         if !mapped {self.stop();}
@@ -624,7 +738,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         let dx=if original.x>40{-40.}else{40.};
         let dy=if original.y>20{-20.}else{20.};
         let target=original.drag_target(dx,dy,w,h).unwrap();
-        ui.begin_drag();
+        ui.begin_drag(0.,0.);
         for _ in 0..10 {ui.queue_drag(dx,dy);}
         assert_eq!(ui.pending_drag.get(),Some(target));
         assert_eq!(ui.position.get(),original);
@@ -635,9 +749,9 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         assert_eq!(ui.sprite.margin(Edge::Left),target.x);
         assert_eq!(ui.sprite.margin(Edge::Top),target.y);
         assert!(ui.pending_drag.get().is_none());
-        ui.begin_drag();ui.end_drag(0.,0.);
+        ui.begin_drag(0.,0.);ui.end_drag(0.,0.);
         assert_eq!(ui.position.get(),target);
-        ui.begin_drag();ui.queue_drag(-15.,10.);ui.cancel_drag();
+        ui.begin_drag(0.,0.);ui.queue_drag(-15.,10.);ui.cancel_drag();
         assert_eq!(ui.position.get(),target);
         assert_eq!(ui.sprite.margin(Edge::Left),target.x);
         assert!(ui.pending_drag.get().is_none());
@@ -672,7 +786,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
         // Fallback preserves the original pointer origin and only disables
         // visual transfer for this grab. Release still applies one offset.
         let before=ui.position.get();
-        ui.begin_drag();ui.create_drag_visual(before);ui.switch_art(ArtOwner::Neither);
+        ui.begin_drag(0.,0.);ui.create_drag_visual(before);ui.switch_art(ArtOwner::Neither);
         ui.fallback_live();
         assert_eq!(ui.drag_origin.get(),Some(before));
         assert!(ui.live_drag_disabled.get()&&ui.drag_visual.borrow().is_none());
@@ -751,6 +865,29 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
             assert!(animation::load(&assets,spec)?.frames.len()>1);verified+=1;
         }
     }
+    for stage in 1..=5{
+        for direction in ["left","right","up","down"]{
+            let spec=animation::ClipSpec{path:format!("drag/stage-{stage}/{direction}.gif").into(),once:false};
+            assert!(animation::load(&assets,spec)?.frames.len()>1);verified+=1;
+        }
+    }
+    for from in 1..5{
+        for step in 0..3{
+            for direction in ["left","right","up","down"]{
+                let spec=animation::ClipSpec{path:format!("drag/growth-{from}-to-{}/step-{step}/{direction}.gif",from+1).into(),once:false};
+                assert!(animation::load(&assets,spec)?.frames.len()>1);verified+=1;
+            }
+        }
+    }
+    // A drag wind selection is direction-specific and does not change needs
+    // or progress; release returns to a persistent base visual.
+    *ui.state.borrow_mut()=PetState::new();ui.set_base();
+    ui.begin_drag(0.,0.);ui.update_wind(20.,0.);
+    assert_eq!(ui.clip.borrow().as_ref().unwrap().spec.path,PathBuf::from("drag/stage-1/right.gif"));
+    ui.update_wind(-20.,0.);
+    assert_eq!(ui.clip.borrow().as_ref().unwrap().spec.path,PathBuf::from("drag/stage-1/left.gif"));
+    ui.cancel_drag();
+    assert_eq!(ui.clip.borrow().as_ref().unwrap().spec.path,PathBuf::from("moods/stage-1/idle.gif"));
     for (_,id,_) in ACTIONS {
         let spec=animation::ClipSpec{path:format!("actions/{id}.png").into(),once:false};
         assert_eq!(animation::load(&assets,spec)?.frames.len(),1);verified+=1;
@@ -766,7 +903,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     ui.confirm.last_child().unwrap().downcast::<Button>().unwrap().emit_clicked();
     assert!(ui.grid.get_visible()&&!ui.restart.get_visible()&&!ui.confirm.get_visible());
     ui.stop();
-    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.handoff_tick.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
+    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&ui.drag_timer.borrow().is_none()&&ui.handoff_timer.borrow().is_none()&&ui.handoff_tick.borrow().is_none()&&ui.drag_visual.borrow().is_none()&&ui.native_timer.borrow().is_none()&&ui.native_drag.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
     println!("MONSTI_SMOKE_PASS frames={len} duration_ms={delays} alpha_cells={cells} menu={width}x{height} media={verified} timed loop/one-shot and terminal/restart verified; no mapping or state writes");
     Ok(())
 }

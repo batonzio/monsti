@@ -24,14 +24,20 @@ absolute development paths are embedded in the package manifest.
 ## Interaction
 
 - At rest one interactive 176×176 Overlay pet layer receives an alpha-shaped
-  input region and never captures keyboard focus. While dragging, the
-  original surface remains stationary and a temporary blank, input-transparent
-  Top layer maps. The original picture is replaced by a real near-transparent full-size texture
-  after that map; two paint cycles and explicit redraws precede the temporary
-  artwork. If the frame clock stalls, the current drag falls back to release-only.
-  Only one picture owns visible artwork. On release the temporary image is
-  cleared and its layer destroyed; the exact final cumulative position is
-  committed once to the real surface. Cancel restores the original position.
+  input region and never captures keyboard focus. On DriftWM, an optional
+  private local Unix socket provides only screen coordinates during an
+  active left-button grab (at most 59 read-only requests/s, bounded worker).
+  The real layer follows an immutable screen-space anchor; there is no
+  visual handoff or extra sprite. Missing/unsupported IPC uses the standard
+  Wayland fallback: a temporary blank non-input Top layer maps, the original
+  is repainted with a near-transparent texture, and the temporary visual
+  receives the only artwork after two paint cycles. Failed frame clocks fall
+  back to release-only. No pointer polling occurs outside a drag, no shell
+  subprocess/global input hook or canvas information is used. Once native
+  movement starts, a failed socket holds its last confirmed absolute
+  position until release rather than switching coordinate systems.
+  Direction-specific wind clips only change visual expression; care and
+  growth state remain unchanged, and release restores the persistent visual.
 - Right click shows an adjacent, monitor-clamped care layer. Its eight
   illustrated, named buttons and four need gauges use the shared core state.
   Restart is shown only in the terminal state, with a second explicit
@@ -49,7 +55,7 @@ absolute development paths are embedded in the package manifest.
 
 `monsti --assets assets --smoke` requires a GTK display but never maps a
 window or writes to user state. It exercises the real frame-advance routine
-at decoded delays, loop vs one-shot behavior, all 129 media files, terminal
+at decoded delays, loop vs one-shot behavior, all 197 media files, terminal
 state and the actual restart confirmation button, alpha input union,
 native non-exclusive layer setup (if the display supports it), and menu
 geometry. For a private session bus use
