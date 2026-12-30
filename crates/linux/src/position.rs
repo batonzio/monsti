@@ -23,7 +23,7 @@ impl Position {
         }
     }
     /// GTK GestureDrag offsets are cumulative from the press anchor. The
-    /// gesture surface stays stationary; only a non-input preview moves.
+    /// gesture surface stays stationary; only the single non-input artwork moves.
     pub fn drag_target(self,dx:f64,dy:f64,width:i32,height:i32)->Option<Self>{
         if !dx.is_finite() || !dy.is_finite(){return None}
         Some(Self{x:self.x.saturating_add(dx.round() as i32),y:self.y.saturating_add(dy.round() as i32)}
@@ -90,8 +90,8 @@ mod tests {
         let target=origin.drag_target(40.,-20.,1920,1080).unwrap();
         assert_eq!(target,Position{x:440,y:180});
         for _ in 0..100 {assert_eq!(origin.drag_target(40.,-20.,1920,1080),Some(target));}
-        // Moving the visual preview must never alter the stationary gesture
-        // origin. Release at the last offset equals the preview exactly.
+        // Moving the artwork must never alter the stationary gesture
+        // origin. Release at the last offset equals the artwork position exactly.
         assert_eq!(origin.drag_target(67.,-13.,1920,1080),Some(Position{x:467,y:187}));
         assert_eq!(origin.drag_target(0.,0.,1920,1080),Some(origin));
         assert_eq!(origin.drag_target(2000.,-2000.,1920,1080),Some(Position{x:1744,y:0}));

@@ -23,12 +23,13 @@ absolute development paths are embedded in the package manifest.
 
 ## Interaction
 
-- The transparent 176×176 layer pet's input region follows the union of
-  opaque cells of the active clip. Left drag uses surface-local motion,
-  coalescing movement of a temporary non-input preview. The actual pet layer
-  receiving the implicit pointer grab stays stationary until release; its
-  margin is committed exactly once. Only the pet receives input; the preview
-  has an empty input region and no keyboard focus.
+- The visible 176×176 pet layer has an empty input region and no keyboard
+  focus. A matching fully transparent input anchor receives an alpha-shaped
+  pointer region. Left drag moves only the single artwork from an immutable
+  surface-local press origin; the input anchor remains stationary until
+  release, when its margin commits once. No temporary preview, duplicate
+  image, or visual handoff is drawn. Cancel returns the same artwork to the
+  committed position.
 - Right click shows an adjacent, monitor-clamped care layer. Its eight
   illustrated, named buttons and four need gauges use the shared core state.
   Restart is shown only in the terminal state, with a second explicit
