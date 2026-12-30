@@ -22,6 +22,13 @@ impl Position {
             y: self.y.clamp(0, height.saturating_sub(h).max(0)),
         }
     }
+    /// GTK GestureDrag offsets are cumulative from the press anchor. The
+    /// gesture surface stays stationary; only a non-input preview moves.
+    pub fn drag_target(self,dx:f64,dy:f64,width:i32,height:i32)->Option<Self>{
+        if !dx.is_finite() || !dy.is_finite(){return None}
+        Some(Self{x:self.x.saturating_add(dx.round() as i32),y:self.y.saturating_add(dy.round() as i32)}
+            .clamped(width,height,PET_SIZE,PET_SIZE))
+    }
     pub fn default_for(width: i32, height: i32) -> Self {
         Self { x: width - PET_SIZE - 22, y: height - PET_SIZE - 62 }
             .clamped(width, height, PET_SIZE, PET_SIZE)
@@ -76,6 +83,20 @@ mod tests {
         assert_eq!(Position{x:-100,y:i32::MAX}.clamped(1920,1080,176,176),Position{x:0,y:904});
         let p=Position{x:100,y:100};
         assert_eq!(p.menu(1920,1080).x,284);
+    }
+    #[test]
+    fn drag_is_anchored_not_accumulated_or_fed_back(){
+        let origin=Position{x:400,y:200};
+        let target=origin.drag_target(40.,-20.,1920,1080).unwrap();
+        assert_eq!(target,Position{x:440,y:180});
+        for _ in 0..100 {assert_eq!(origin.drag_target(40.,-20.,1920,1080),Some(target));}
+        // Moving the visual preview must never alter the stationary gesture
+        // origin. Release at the last offset equals the preview exactly.
+        assert_eq!(origin.drag_target(67.,-13.,1920,1080),Some(Position{x:467,y:187}));
+        assert_eq!(origin.drag_target(0.,0.,1920,1080),Some(origin));
+        assert_eq!(origin.drag_target(2000.,-2000.,1920,1080),Some(Position{x:1744,y:0}));
+        assert_eq!(origin.drag_target(30.,5.,1920,1080),Some(Position{x:430,y:205}));
+        assert_eq!(origin.drag_target(f64::NAN,0.,1920,1080),None);
     }
     #[test]
     fn tiny_output_never_negative() {

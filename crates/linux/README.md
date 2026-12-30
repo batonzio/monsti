@@ -25,7 +25,10 @@ absolute development paths are embedded in the package manifest.
 
 - The transparent 176×176 layer pet's input region follows the union of
   opaque cells of the active clip. Left drag uses surface-local motion,
-  coalescing native layer-margin changes; only the pet receives input.
+  coalescing movement of a temporary non-input preview. The actual pet layer
+  receiving the implicit pointer grab stays stationary until release; its
+  margin is committed exactly once. Only the pet receives input; the preview
+  has an empty input region and no keyboard focus.
 - Right click shows an adjacent, monitor-clamped care layer. Its eight
   illustrated, named buttons and four need gauges use the shared core state.
   Restart is shown only in the terminal state, with a second explicit

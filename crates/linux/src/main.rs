@@ -86,6 +86,8 @@ struct Ui {
     sprite:gtk::ApplicationWindow,
     menu:gtk::ApplicationWindow,
     picture:gtk::Picture,
+    preview:gtk::ApplicationWindow,
+    preview_picture:gtk::Picture,
     grid:gtk::Grid,
     meters_box:GtkBox,
     meters:Vec<gtk::ProgressBar>,
@@ -105,9 +107,11 @@ struct Ui {
     tick_timer:RefCell<Option<glib::SourceId>>,
     last_tick:Cell<Instant>,
     last_save:Cell<Instant>,
-    dragging:Cell<bool>,
+    drag_origin:Cell<Option<Position>>,
     drag_delta:Cell<Option<(f64,f64)>>,
     drag_timer:RefCell<Option<glib::SourceId>>,
+    preview_position:Cell<Option<Position>>,
+    settle_timer:RefCell<Option<glib::SourceId>>,
 }
 
 impl Ui {
@@ -124,6 +128,18 @@ impl Ui {
         picture.set_size_request(PET_SIZE,PET_SIZE);
         picture.set_tooltip_text(Some("Monsti — drag with left mouse; right click for care"));
         sprite.set_child(Some(&picture));
+        // A temporary *non-input* visual preview moves instead of the
+        // gesture-receiving Wayland surface. Keeping the original stationary
+        // preserves the implicit pointer grab's coordinate frame.
+        let preview=gtk::ApplicationWindow::builder().application(app).title("Monsti drag preview").decorated(false).resizable(false).default_width(PET_SIZE).default_height(PET_SIZE).hide_on_close(true).build();
+        preview.add_css_class("monsti-sprite");preview.set_focusable(false);
+        layer(&preview,"monsti-drag-preview",monitor.as_ref(),supported);
+        let preview_picture=gtk::Picture::new();
+        preview_picture.set_can_shrink(true);preview_picture.set_can_target(false);
+        preview_picture.set_size_request(PET_SIZE,PET_SIZE);preview.set_child(Some(&preview_picture));
+        preview.connect_realize(|window|{
+            if let Some(surface)=window.surface(){surface.set_input_region(&gtk::cairo::Region::create());}
+        });
         let menu=gtk::ApplicationWindow::builder().application(app).title("Monsti care").decorated(false).resizable(false).default_width(MENU_WIDTH).hide_on_close(true).build();
         menu.add_css_class("monsti-menu");menu.set_cursor_from_name(Some("default"));
         layer(&menu,"monsti-actions",monitor.as_ref(),supported);
@@ -165,10 +181,10 @@ impl Ui {
         let status=gtk::Label::new(None);status.add_css_class("warning");status.set_wrap(true);status.set_max_width_chars(28);status.set_visible(false);card.append(&status);
         let now=Instant::now();
         let this=Rc::new(Self{
-            app:app.clone(),sprite,menu,picture,grid,meters_box,meters,restart,confirm,status,
+            app:app.clone(),sprite,menu,picture,preview,preview_picture,grid,meters_box,meters,restart,confirm,status,
             state:RefCell::new(state), state_path,pos_path,assets,position:Cell::new(position),monitor,layer_supported:supported,
             clip:RefCell::new(None),frame:Cell::new(0),animation_timer:RefCell::new(None),
-            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),dragging:Cell::new(false),drag_delta:Cell::new(None),drag_timer:RefCell::new(None),
+            tick_timer:RefCell::new(None),last_tick:Cell::new(now),last_save:Cell::new(now),drag_origin:Cell::new(None),drag_delta:Cell::new(None),drag_timer:RefCell::new(None),preview_position:Cell::new(None),settle_timer:RefCell::new(None),
         });
         for (action,button) in action_buttons{
             let weak=Rc::downgrade(&this);button.connect_clicked(move |_|if let Some(ui)=weak.upgrade(){ui.care(action);});
@@ -196,12 +212,19 @@ impl Ui {
         });
         this.picture.add_controller(click);
         let drag=gtk::GestureDrag::new();drag.set_button(gdk::BUTTON_PRIMARY);
-        let weak=Rc::downgrade(&this);drag.connect_drag_begin(move |_,_,_|if let Some(ui)=weak.upgrade(){ui.dragging.set(true);ui.menu.set_visible(false);});
-        let weak=Rc::downgrade(&this);drag.connect_drag_update(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.queue_drag(dx,dy);});
-        let weak=Rc::downgrade(&this);drag.connect_drag_end(move |_,_,_|if let Some(ui)=weak.upgrade(){
-            if let Some(timer)=ui.drag_timer.borrow_mut().take(){timer.remove();}
-            ui.apply_drag();ui.dragging.set(false);ui.persist_position();
+        let weak=Rc::downgrade(&this);this.preview.connect_map(move |window|{
+            if let Some(surface)=window.surface(){surface.set_input_region(&gtk::cairo::Region::create());}
+            if let Some(ui)=weak.upgrade(){
+                if ui.drag_origin.get().is_some() || ui.settle_timer.borrow().is_some(){
+                    // Opacity affects painting, not allocation, mapping or input.
+                    ui.picture.set_opacity(0.);
+                }
+            }
         });
+        let weak=Rc::downgrade(&this);drag.connect_drag_begin(move |_,_,_|if let Some(ui)=weak.upgrade(){ui.begin_drag();});
+        let weak=Rc::downgrade(&this);drag.connect_drag_update(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.queue_drag(dx,dy);});
+        let weak=Rc::downgrade(&this);drag.connect_drag_end(move |_,dx,dy|if let Some(ui)=weak.upgrade(){ui.end_drag(dx,dy);});
+        let weak=Rc::downgrade(&this);drag.connect_cancel(move |_,_|if let Some(ui)=weak.upgrade(){ui.cancel_drag();});
         this.picture.add_controller(drag);
         this.update_menu();this.set_position(position);
         this
@@ -214,27 +237,75 @@ impl Ui {
         let(w,h)=self.size();let p=pos.clamped(w,h,PET_SIZE,PET_SIZE);self.position.set(p);
         if self.layer_supported {self.sprite.set_margin(Edge::Left,p.x);self.sprite.set_margin(Edge::Top,p.y);}
     }
+    fn begin_drag(&self){
+        self.cancel_drag();
+        if !self.layer_supported {return}
+        self.drag_origin.set(Some(self.position.get()));
+        self.menu.set_visible(false);
+    }
     fn queue_drag(self:&Rc<Self>,dx:f64,dy:f64){
-        if !self.dragging.get() || !self.layer_supported {return}
+        if self.drag_origin.get().is_none() || !self.layer_supported || !dx.is_finite() || !dy.is_finite() {return}
         self.drag_delta.set(Some((dx,dy)));
-        // At most one margin update per frame interval; don't flood Wayland
-        // with commits on high-sample-rate pointing devices.
+        // At most one preview margin update per frame interval.
         if self.drag_timer.borrow().is_some(){return}
         let weak=Rc::downgrade(self);
         *self.drag_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(16),move ||{
             if let Some(ui)=weak.upgrade(){ui.drag_timer.borrow_mut().take();ui.apply_drag();}
         }));
     }
+    fn place_preview(&self,target:Position){
+        if self.preview_position.get()!=Some(target){
+            self.preview.set_margin(Edge::Left,target.x);
+            self.preview.set_margin(Edge::Top,target.y);
+            self.preview_position.set(Some(target));
+        }
+        if !self.preview.is_visible(){
+            self.preview_picture.set_paintable(self.picture.paintable().as_ref());
+            self.preview.set_visible(true);
+        }
+    }
     fn apply_drag(&self){
         let Some((dx,dy))=self.drag_delta.take() else{return};
-        if !self.dragging.get() || !self.layer_supported {return}
-        // Wayland motion is surface-local: moving its margins shifts the
-        // local pointer origin. Offset from the held point is applied to the
-        // current layer position, not an absolute/global cursor.
-        if dx.abs()>=1. || dy.abs()>=1.{
-            let p=self.position.get();
-            self.set_position(Position{x:p.x.saturating_add(dx.round() as i32),y:p.y.saturating_add(dy.round() as i32)});
-        }
+        let Some(origin)=self.drag_origin.get()else{return};
+        if !self.layer_supported{return}
+        let(w,h)=self.size();
+        let Some(target)=origin.drag_target(dx,dy,w,h) else{return};
+        if target!=origin || self.preview.is_visible(){self.place_preview(target);}
+    }
+    fn finish_preview(&self){
+        if let Some(timer)=self.settle_timer.borrow_mut().take(){timer.remove();}
+        self.picture.set_opacity(1.);
+        self.preview.set_visible(false);
+        self.preview_picture.set_paintable(None::<&gdk::Paintable>);
+        self.preview_position.set(None);
+    }
+    fn end_drag(self:&Rc<Self>,dx:f64,dy:f64){
+        if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
+        self.drag_delta.set(None);
+        let Some(origin)=self.drag_origin.take()else{return};
+        let (w,h)=self.size();
+        let Some(target)=origin.drag_target(dx,dy,w,h)else{self.finish_preview();return};
+        if self.preview.is_visible(){self.place_preview(target);}
+        // Commit the receiving surface once, *after* release, from the exact
+        // final cumulative delta. Never add cumulative displacement repeatedly.
+        if target!=origin{self.set_position(target);self.persist_position();}
+        if self.preview.is_visible(){
+            // Keep the visual at the release position until the compositor
+            // processes the final real layer margins, then swap artwork back.
+            let weak=Rc::downgrade(self);
+            *self.settle_timer.borrow_mut()=Some(glib::timeout_add_local_once(Duration::from_millis(40),move ||{
+                if let Some(ui)=weak.upgrade(){ui.settle_timer.borrow_mut().take();ui.finish_preview();}
+            }));
+        }else{self.finish_preview();}
+    }
+    fn cancel_drag(&self){
+        if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
+        self.drag_delta.set(None);self.drag_origin.set(None);
+        self.finish_preview();
+    }
+    fn paint(&self,texture:&gdk::MemoryTexture){
+        self.picture.set_paintable(Some(texture));
+        if self.preview.is_visible(){self.preview_picture.set_paintable(Some(texture));}
     }
     fn open_menu(&self){
         self.update_menu();
@@ -287,7 +358,7 @@ impl Ui {
             if let Some(clip)=active.as_mut(){
                 if clip.spec.path==spec.path{
                     clip.spec=spec.clone();
-                    self.frame.set(0);self.picture.set_paintable(Some(&clip.frames[0].texture));
+                    self.frame.set(0);self.paint(&clip.frames[0].texture);
                     drop(active);
                     if self.sprite.is_mapped(){self.schedule_frame();}
                     return;
@@ -302,7 +373,7 @@ impl Ui {
         });
         match result{
             Ok(clip)=>{
-                self.picture.set_paintable(Some(&clip.frames[0].texture));
+                self.paint(&clip.frames[0].texture);
                 self.frame.set(0);*self.clip.borrow_mut()=Some(clip);
                 self.apply_input();
                 if self.sprite.is_mapped(){self.schedule_frame();}
@@ -337,7 +408,7 @@ impl Ui {
             animation::next_frame(self.frame.get(),clip.frames.len(),clip.spec.once)
         };
         if let Some(index)=next{
-            if let Some(clip)=self.clip.borrow().as_ref(){self.picture.set_paintable(Some(&clip.frames[index].texture));}
+            if let Some(clip)=self.clip.borrow().as_ref(){self.paint(&clip.frames[index].texture);}
             self.frame.set(index);
             if self.sprite.is_mapped(){self.schedule_frame();}
         }else{self.set_base();}
@@ -384,8 +455,7 @@ impl Ui {
     fn stop(&self){
         self.stop_animation();
         if let Some(timer)=self.tick_timer.borrow_mut().take(){timer.remove();}
-        if let Some(timer)=self.drag_timer.borrow_mut().take(){timer.remove();}
-        self.drag_delta.set(None);self.dragging.set(false);
+        self.cancel_drag();
         self.persist_state();self.persist_position();
     }
     fn hide(&self){
@@ -435,7 +505,17 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     assert!(!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
     assert_eq!(ACTIONS.len(),8);
     assert!(ui.grid.child_at(3,1).is_some());
-    if ui.layer_supported{assert_eq!(ui.sprite.keyboard_mode(),KeyboardMode::None);assert_eq!(ui.menu.keyboard_mode(),KeyboardMode::None);}
+    if ui.layer_supported{
+        assert_eq!(ui.sprite.keyboard_mode(),KeyboardMode::None);
+        assert_eq!(ui.menu.keyboard_mode(),KeyboardMode::None);
+        assert_eq!(ui.preview.keyboard_mode(),KeyboardMode::None);
+        let original=ui.position.get();
+        ui.begin_drag();ui.end_drag(0.,0.);
+        assert_eq!(ui.position.get(),original);
+        ui.begin_drag();ui.cancel_drag();
+        assert_eq!(ui.position.get(),original);
+        assert!(!ui.preview.is_mapped());
+    }
     ui.set_base();
     let (len,delays,cells)={
         let clip=ui.clip.borrow();let clip=clip.as_ref().expect("stage-one animation");
@@ -487,7 +567,7 @@ fn smoke(assets:PathBuf)->Result<(),Box<dyn std::error::Error>>{
     ui.confirm.last_child().unwrap().downcast::<Button>().unwrap().emit_clicked();
     assert!(ui.grid.get_visible()&&!ui.restart.get_visible()&&!ui.confirm.get_visible());
     ui.stop();
-    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped());
+    assert!(ui.animation_timer.borrow().is_none()&&ui.tick_timer.borrow().is_none()&&!ui.sprite.is_mapped()&&!ui.menu.is_mapped()&&!ui.preview.is_mapped());
     println!("MONSTI_SMOKE_PASS frames={len} duration_ms={delays} alpha_cells={cells} menu={width}x{height} media={verified} timed loop/one-shot and terminal/restart verified; no mapping or state writes");
     Ok(())
 }
